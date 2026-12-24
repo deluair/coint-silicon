@@ -1664,9 +1664,8 @@ def emit_johansen_core(asm: Arm64Asm) -> None:
     asm.cmp(26, 20)
     asm.b_cond("hs", "_j_whiten")
 
-    # S01[i, j] for ALL j = 0..K-1
-    asm.movz(3, 0)  # keep j in x22? No, x22 is lags! Save/use stack or push!
-    # Wait: let's store j in [SP+8]! Simple & bug-free!
+    # S01[i, j] for ALL j = 0..K-1 (loop index j stored at [SP+8])
+    asm.movz(3, 0)
     asm.str(3, SP, 8)
     asm.label("_j_s01_j")
     asm.ldr(3, SP, 8)
@@ -2656,10 +2655,11 @@ def emit_mode0_unit_root(asm: Arm64Asm) -> None:
     asm.add_imm(4, 4, 1)
 
     asm.label("_m0_adf_ols")
-    # Call _ols_unit_root(X_base, dy + p*8, n_eff, S, m, res_buf, small_buf)
-    asm.sub_imm(SP, SP, 32)
-    asm.str(10, SP, 0)  # n_eff
-    asm.str(4, SP, 8)  # m
+    # Fixed-lag OLS on n_eff = T - 1 - p for (t_stat, gamma, se, rss);
+    # then common-sample OLS on n_common = T - 1 - max_lag (t = max_lag+1..T-1)
+    # so AIC/BIC lag selection compares all p = 0..max_lag on the exact same sample.
+    asm.sub_imm(SP, SP, 48)
+    asm.str(4, SP, 0)  # m
     asm.mov(0, 26)
     asm.add(1, 24, 28, shift_lsl=3)  # y_dep = dy[p..]
     asm.mov(2, 10)
@@ -2668,50 +2668,125 @@ def emit_mode0_unit_root(asm: Arm64Asm) -> None:
     asm.mov(5, 25)
     asm.mov(6, 27)
     asm.bl("_ols_unit_root")
-    asm.cbnz(0, "_m0_fail_pop")
+    asm.cbnz(0, "_m0_fail_pop48")
 
-    # Save t_stat(d0), gamma(d1), se(d2), rss(d3) while computing aic, bic
-    asm.str_d(0, SP, 16)
-    asm.str_d(1, SP, 24)
-    asm.sub_imm(SP, SP, 16)
-    asm.str_d(2, SP, 0)
-    asm.str_d(3, SP, 8)
+    # Save fixed-lag [t_stat, gamma, se, rss] and default rss_common = rss (exact when p == max_lag)
+    asm.str_d(0, SP, 8)
+    asm.str_d(1, SP, 16)
+    asm.str_d(2, SP, 24)
+    asm.str_d(3, SP, 32)
+    asm.str_d(3, SP, 40)
 
-    # ln_s2 = ln(rss / n_eff)
-    asm.ldr(10, SP, 16)  # n_eff
+    # If p == max_lag, fixed sample already equals common sample
+    asm.cmp(28, 21)
+    asm.b_cond("eq", "_m0_adf_ic")
+
+    # Build common-sample design matrix on n_common = T - 1 - max_lag
+    asm.sub_imm(10, 20, 1)
+    asm.sub(10, 10, 21)  # x10 = n_common
+    # Col 0: y[max_lag .. T-2]
+    asm.mov(0, 26)
+    asm.add(1, 19, 21, shift_lsl=3)
+    asm.mov(2, 10)
+    asm.bl("_copy_f64_neon")
+
+    # Cols 1..p: dy[max_lag-j .. T-2-j]
+    asm.movz(4, 1)
+    asm.label("_m0_adf_cs_lag")
+    asm.cmp(4, 28)
+    asm.b_cond("hi", "_m0_adf_cs_det")
+    asm.mul(9, 4, 23)
+    asm.add(0, 26, 9)
+    asm.sub(11, 21, 4)
+    asm.add(1, 24, 11, shift_lsl=3)
+    asm.mov(2, 10)
+    asm.bl("_copy_f64_neon")
+    asm.add_imm(4, 4, 1)
+    asm.b("_m0_adf_cs_lag")
+
+    # Deterministic columns on n_common: det_mode stored at outer [SP+8] == current [SP+56]
+    asm.label("_m0_adf_cs_det")
+    asm.add_imm(4, 28, 1)  # m = 1 + p
+    asm.ldr(11, SP, 56)  # det_mode
+    asm.cbz(11, "_m0_adf_cs_ols")
+    asm.mul(9, 4, 23)
+    asm.add(12, 26, 9)
+    asm.ldr_d_lit(0, "_ur_one")
+    asm.movz(5, 0)
+    asm.label("_m0_adf_cs_c")
+    asm.cmp(5, 10)
+    asm.b_cond("hs", "_m0_adf_cs_c_done")
+    asm.str_d_reg_lsl3(0, 12, 5)
+    asm.add_imm(5, 5, 1)
+    asm.b("_m0_adf_cs_c")
+    asm.label("_m0_adf_cs_c_done")
+    asm.add_imm(4, 4, 1)
+
+    asm.cmp_imm(11, 2)
+    asm.b_cond("ne", "_m0_adf_cs_ols")
+    asm.mul(9, 4, 23)
+    asm.add(12, 26, 9)
+    asm.movz(5, 0)
+    asm.label("_m0_adf_cs_tr")
+    asm.cmp(5, 10)
+    asm.b_cond("hs", "_m0_adf_cs_tr_done")
+    asm.add_imm(6, 5, 1)
+    asm.scvtf_d_x(0, 6)
+    asm.str_d_reg_lsl3(0, 12, 5)
+    asm.add_imm(5, 5, 1)
+    asm.b("_m0_adf_cs_tr")
+    asm.label("_m0_adf_cs_tr_done")
+    asm.add_imm(4, 4, 1)
+
+    asm.label("_m0_adf_cs_ols")
+    asm.mov(0, 26)
+    asm.add(1, 24, 21, shift_lsl=3)  # y_dep = dy[max_lag..]
+    asm.mov(2, 10)
+    asm.mov(3, 23)
+    # x4 already = m
+    asm.mov(5, 25)
+    asm.mov(6, 27)
+    asm.bl("_ols_unit_root")
+    asm.cbnz(0, "_m0_fail_pop48")
+    asm.str_d(3, SP, 40)  # rss_common
+
+    # Compute common-sample AIC and BIC using n_common = T - 1 - max_lag
+    asm.label("_m0_adf_ic")
+    asm.sub_imm(10, 20, 1)
+    asm.sub(10, 10, 21)  # n_common
+    asm.ldr_d(3, SP, 40)  # rss_common
     asm.scvtf_d_x(4, 10)
     asm.fdiv_d(0, 3, 4)
-    asm.bl("_log_f64")  # d0 = ln(rss/n_eff)
-    asm.sub_imm(SP, SP, 16)
-    asm.str_d(0, SP, 0)  # ln_s2
-    # ln(n_eff)
-    asm.ldr(10, SP, 32)
-    asm.scvtf_d_x(0, 10)
-    asm.bl("_log_f64")  # d0 = ln(n_eff)
+    asm.bl("_log_f64")  # d0 = ln(rss_common / n_common)
+    asm.str_d(0, SP, 40)  # save ln_s2
 
-    asm.ldr_d(4, SP, 0)  # d4 = ln_s2
-    asm.add_imm(SP, SP, 16)
-    asm.ldr(10, SP, 16)  # n_eff
-    asm.ldr(11, SP, 24)  # m
-    asm.scvtf_d_x(5, 10)  # n_eff
+    asm.sub_imm(10, 20, 1)
+    asm.sub(10, 10, 21)  # n_common
+    asm.scvtf_d_x(0, 10)
+    asm.bl("_log_f64")  # d0 = ln(n_common)
+
+    asm.ldr_d(4, SP, 40)  # d4 = ln_s2
+    asm.sub_imm(10, 20, 1)
+    asm.sub(10, 10, 21)  # n_common
+    asm.ldr(11, SP, 0)  # m
+    asm.scvtf_d_x(5, 10)  # n_common
     asm.scvtf_d_x(6, 11)  # m
     asm.ldr_d_lit(7, "_ur_two")
-    # aic = ln_s2 + 2*m / n_eff
+    # aic = ln_s2 + 2*m / n_common
     asm.fmul_d(1, 6, 7)
     asm.fdiv_d(1, 1, 5)
     asm.fadd_d(1, 4, 1)  # d1 = aic
-    # bic = ln_s2 + m * ln(n_eff) / n_eff
+    # bic = ln_s2 + m * ln(n_common) / n_common
     asm.fmul_d(2, 6, 0)
     asm.fdiv_d(2, 2, 5)
     asm.fadd_d(2, 4, 2)  # d2 = bic
 
-    # Restore se, rss, t_stat, gamma
-    asm.ldr_d(6, SP, 0)  # se
-    asm.ldr_d(7, SP, 8)  # rss
-    asm.add_imm(SP, SP, 16)
-    asm.ldr_d(0, SP, 16)  # t_stat
-    asm.ldr_d(3, SP, 24)  # gamma
-    asm.add_imm(SP, SP, 32)
+    # Restore fixed-lag t_stat(d0), gamma(d3), se(d6), rss(d7) and pop 48-byte frame
+    asm.ldr_d(0, SP, 8)
+    asm.ldr_d(3, SP, 16)
+    asm.ldr_d(6, SP, 24)
+    asm.ldr_d(7, SP, 32)
+    asm.add_imm(SP, SP, 48)
 
     # Store [t_stat, gamma, se, aic, bic, rss] to out_ptr (advance by 48 bytes)
     asm.ldr(9, SP, 0)
@@ -3027,6 +3102,10 @@ def emit_mode0_unit_root(asm: Arm64Asm) -> None:
     asm.movz(0, 0)
     asm.b("_m0_epilog")
 
+    asm.label("_m0_fail_pop48")
+    asm.add_imm(SP, SP, 48)
+    asm.b("_m0_fail")
+
     asm.label("_m0_fail_pop")
     asm.add_imm(SP, SP, 32)
     asm.label("_m0_fail")
@@ -3252,7 +3331,7 @@ def build_coint_binary(out_path: pathlib.Path | None = None) -> dict:
     emit_exit(asm, 12)
     asm.label("_m1_dok")
 
-    # M2 = K*(lags-1) + det_mode <= 64, and T_eff = T - lags > M2 + K + 1
+    # M2 = K*(lags-1) + det_mode <= 64, and T_eff - M2 >= 2*K (i.e. T >= M2 + 2*K + lags)
     asm.sub_imm(9, 26, 1)
     asm.mul(9, 25, 9)
     asm.add(9, 9, 28)  # M2
@@ -3260,9 +3339,8 @@ def build_coint_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.b_cond("ls", "_m1_m2ok")
     emit_exit(asm, 12)
     asm.label("_m1_m2ok")
-    asm.add(10, 9, 25)
-    asm.add(10, 10, 26)
-    asm.add_imm(10, 10, 2)
+    asm.add(10, 9, 25, shift_lsl=1)  # M2 + 2*K
+    asm.add(10, 10, 26)  # M2 + 2*K + lags
     asm.cmp(24, 10)
     asm.b_cond("hs", "_m1_tok")
     emit_exit(asm, 12)
@@ -3422,9 +3500,12 @@ def build_coint_binary(out_path: pathlib.Path | None = None) -> dict:
     emit_exit(asm, 12)
     asm.label("_m2_dok")
 
-    # Check T > K*lags + 4
-    asm.mul(9, 25, 26)
-    asm.add_imm(9, 9, 5)
+    # Enforce T_eff - M2 >= 2*K (i.e. T >= M2 + 2*K + lags), where M2 = K*(lags-1) + det_mode
+    asm.sub_imm(9, 26, 1)
+    asm.mul(9, 25, 9)
+    asm.add(9, 9, 28)  # M2
+    asm.add(9, 9, 25, shift_lsl=1)  # M2 + 2*K
+    asm.add(9, 9, 26)  # M2 + 2*K + lags
     asm.cmp(24, 9)
     asm.b_cond("hs", "_m2_tok")
     emit_exit(asm, 12)
@@ -3517,10 +3598,9 @@ def build_coint_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.mrs_cntvct(9)
     asm.str(9, SP, 152)
 
+    # Store output cursor at [SP+192] and replication counter at [SP+184] (x20 holds out_path)
     asm.ldr(19, SP, 128)
-    asm.add_imm(19, 19, 64)  # x19 = out_cursor (safe: x19 was in_path, no longer needed!)
-    # Wait: preserve x20 = out_path! We DO need x20 at _finish_and_write!
-    # Use SP+184 for rep counter and SP+192 for out_cursor!
+    asm.add_imm(19, 19, 64)
     asm.str(19, SP, 192)
     asm.movz(9, 0)
     asm.str(9, SP, 184)
@@ -3712,7 +3792,7 @@ def build_coint_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.b_cond("hs", "_m3_sok")
     emit_exit(asm, 12)
     asm.label("_m3_sok")
-    # win_len <= T and win_len > M2 + K + lags + 1
+    # win_len <= T and win_len - lags - M2 >= 2*K (i.e. win_len >= M2 + 2*K + lags)
     asm.cmp(27, 24)
     asm.b_cond("ls", "_m3_wle")
     emit_exit(asm, 12)
@@ -3724,9 +3804,8 @@ def build_coint_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.b_cond("ls", "_m3_m2ok")
     emit_exit(asm, 12)
     asm.label("_m3_m2ok")
-    asm.add(10, 9, 25)
-    asm.add(10, 10, 26)
-    asm.add_imm(10, 10, 2)
+    asm.add(10, 9, 25, shift_lsl=1)  # M2 + 2*K
+    asm.add(10, 10, 26)  # M2 + 2*K + lags
     asm.cmp(27, 10)
     asm.b_cond("hs", "_m3_wok")
     emit_exit(asm, 12)

@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
 import re
 import subprocess
+import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 BIN_ARM64 = ROOT / "dist" / "coint_arm64"
 
 TEXT_SUFFIXES = {".py", ".c", ".h", ".md", ".toml", ".json", ".sh", ".do"}
@@ -62,12 +67,35 @@ def test_disassembly_neon_and_reg31_hygiene() -> None:
     assert any("CNTVCT_EL0" in ln for ln in lines), "Missing CNTVCT_EL0 hardware timer"
 
     bad_sp = []
+    bad_zr = []
     for ln in lines:
         for pat in FORBIDDEN_OPCODES:
             assert not pat.search(ln), f"Forbidden instruction in disassembly: {ln}"
-        if re.search(r"\bsp\b", ln) and not ALLOWED_SP_RE.match(ln):
+        if re.search(r"\bsp\b", ln, flags=re.IGNORECASE) and not ALLOWED_SP_RE.match(ln):
             bad_sp.append(ln)
+        if re.search(r"\b[xw]zr\b", ln, flags=re.IGNORECASE):
+            bad_zr.append(ln)
     assert not bad_sp, "Unexpected SP / REG-31 instructions:\n" + "\n".join(bad_sp)
+    assert not bad_zr, "Unexpected XZR/WZR REG-31 operands in disassembly:\n" + "\n".join(bad_zr)
+
+
+def test_manifest_verify_fails_closed() -> None:
+    from scripts.fetch_data import verify_manifest
+
+    with tempfile.TemporaryDirectory() as td_s:
+        td = pathlib.Path(td_s)
+        # Missing manifest
+        assert verify_manifest(td / "missing.json", td) == 1
+        # Empty object (no datasets key)
+        m_empty = td / "empty.json"
+        m_empty.write_text("{}", encoding="utf-8")
+        assert verify_manifest(m_empty, td) == 1
+        # Empty datasets mapping
+        m_nods = td / "nods.json"
+        m_nods.write_text(json.dumps({"datasets": {}}), encoding="utf-8")
+        assert verify_manifest(m_nods, td) == 1
+        # Real pinned manifest passes
+        assert verify_manifest() == 0
 
 
 def test_zero_github_workflows() -> None:

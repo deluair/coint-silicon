@@ -238,10 +238,14 @@ def download_denmark() -> dict:
 def download_fred_kpsw() -> dict:
     series_maps: dict[str, dict[str, float]] = {}
     source_urls: dict[str, str] = {}
+    raw_csv_sha256: dict[str, str] = {}
+    vintage_utc = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     for code in FRED_SERIES:
         url = FRED_BASE + code
         source_urls[code] = url
-        text = _fetch_bytes(url).decode("utf-8")
+        raw_bytes = _fetch_bytes(url)
+        raw_csv_sha256[code] = hashlib.sha256(raw_bytes).hexdigest()
+        text = raw_bytes.decode("utf-8")
         reader = csv.DictReader(io.StringIO(text))
         m: dict[str, float] = {}
         for row in reader:
@@ -285,27 +289,59 @@ def download_fred_kpsw() -> dict:
         "rows": len(common_dates),
         "columns": out_cols,
         "date_range": f"{common_dates[0]} to {common_dates[-1]}",
+        "vintage_utc": vintage_utc,
         "source_urls": source_urls,
+        "raw_csv_sha256": raw_csv_sha256,
         "citation": "King, R. G., Plosser, C. I., Stock, J. H. & Watson, M. W. (1991), American Economic Review 81(4), 819-840; BEA/FRED live quarterly series.",
     }
 
 
-def verify_manifest() -> int:
-    if not MANIFEST_PATH.exists():
-        print(f"ERROR: missing manifest {MANIFEST_PATH}", file=sys.stderr)
+REQUIRED_DATASETS = ("denmark_jj1990", "fred_kpsw1991")
+
+
+def verify_manifest(manifest_path: pathlib.Path | None = None, root_dir: pathlib.Path | None = None) -> int:
+    mpath = manifest_path or MANIFEST_PATH
+    rdir = root_dir or ROOT
+    if not mpath.exists():
+        print(f"ERROR: missing manifest {mpath}", file=sys.stderr)
         return 1
-    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    try:
+        manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"ERROR: invalid manifest JSON {mpath}: {exc}", file=sys.stderr)
+        return 1
+    if not isinstance(manifest, dict):
+        print("ERROR: manifest root must be a JSON object", file=sys.stderr)
+        return 1
+    datasets = manifest.get("datasets")
+    if not isinstance(datasets, dict) or len(datasets) == 0:
+        print("ERROR: manifest missing non-empty 'datasets' mapping (fail-closed)", file=sys.stderr)
+        return 1
+    missing_req = [k for k in REQUIRED_DATASETS if k not in datasets]
+    if missing_req:
+        print(f"ERROR: manifest missing required datasets: {missing_req}", file=sys.stderr)
+        return 1
+
     ok = True
-    for name, entry in manifest.get("datasets", {}).items():
-        p = ROOT / entry["file"]
+    for name, entry in datasets.items():
+        if not isinstance(entry, dict) or "file" not in entry or "sha256" not in entry or "rows" not in entry:
+            print(f"FAIL [{name}]: malformed dataset entry", file=sys.stderr)
+            ok = False
+            continue
+        p = rdir / entry["file"]
         if not p.exists():
             print(f"FAIL [{name}]: missing file {entry['file']}", file=sys.stderr)
             ok = False
             continue
         actual = sha256_file(p)
         expected = entry["sha256"]
+        with p.open("r", encoding="utf-8", newline="") as f:
+            row_count = sum(1 for _ in csv.reader(f)) - 1
         if actual != expected:
             print(f"FAIL [{name}]: sha256 mismatch\n  expected: {expected}\n  actual:   {actual}", file=sys.stderr)
+            ok = False
+        elif row_count != int(entry["rows"]):
+            print(f"FAIL [{name}]: row count mismatch (expected {entry['rows']}, got {row_count})", file=sys.stderr)
             ok = False
         else:
             print(f"OK   [{name}]: {entry['file']} ({entry['rows']} rows, sha256={actual[:16]}...)")
@@ -315,12 +351,29 @@ def verify_manifest() -> int:
 def main() -> int:
     ap = argparse.ArgumentParser()
     mode = ap.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--download", action="store_true", help="Download primary sources and update manifest")
+    mode.add_argument(
+        "--download",
+        action="store_true",
+        help="Download primary sources (refuses to overwrite existing pinned manifest unless --update-manifest is set)",
+    )
     mode.add_argument("--verify", action="store_true", help="Read-only SHA-256 verification against pinned manifest")
+    ap.add_argument(
+        "--update-manifest",
+        action="store_true",
+        help="Explicitly allow overwriting an existing pinned data/manifest.json during --download",
+    )
     args = ap.parse_args()
 
     if args.verify:
         return verify_manifest()
+
+    if MANIFEST_PATH.exists() and not args.update_manifest:
+        print(
+            f"REFUSED: {MANIFEST_PATH} already exists with pinned reference hashes. "
+            "Pass --update-manifest explicitly to refresh live FRED/CRAN vintages and rewrite hashes.",
+            file=sys.stderr,
+        )
+        return 1
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     denmark_meta = download_denmark()

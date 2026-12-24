@@ -14,6 +14,7 @@ Runs:
 
 from __future__ import annotations
 
+import ctypes
 import datetime as dt
 import json
 import math
@@ -91,11 +92,22 @@ def _unpack_mode1(arr: np.ndarray, T: int, K: int, lags: int, r: int, det_mode: 
     }
 
 
-def _max_rel_err(got: np.ndarray | float, ref: np.ndarray | float) -> float:
+def _max_mixed_err(got: np.ndarray | float, ref: np.ndarray | float) -> float:
+    """Mixed (bounded) error: |got - ref| / max(1, |ref|) (absolute for |ref|<1, relative for |ref|>=1)."""
     g = np.asarray(got, dtype=np.float64)
     r = np.asarray(ref, dtype=np.float64)
     denom = np.maximum(1.0, np.abs(r))
     return float(np.max(np.abs(g - r) / denom))
+
+
+def _max_true_rel_err(got: np.ndarray | float, ref: np.ndarray | float) -> float:
+    """True elementwise relative error: max(|got - ref| / |ref|) over nonzero |ref|."""
+    g = np.asarray(got, dtype=np.float64)
+    r = np.asarray(ref, dtype=np.float64)
+    mask = np.abs(r) > 0.0
+    if not np.any(mask):
+        return 0.0
+    return float(np.max(np.abs(g[mask] - r[mask]) / np.abs(r[mask])))
 
 
 def _dfgls_numpy_oracle(y: np.ndarray, max_lag: int, trend: bool) -> np.ndarray:
@@ -247,13 +259,24 @@ def _classify_parity(err: float) -> str:
     return "FAIL"
 
 
-def _measure_log_ulp_model() -> dict:
-    """Measure exact max ULP bound of the range-reduced 10-term Horner ln(x) algorithm."""
+def _measure_log_ulp_fused() -> dict:
+    """Measure exact max ULP bound of `_log_f64` using hardware IEEE-754 fused `fma`.
+
+    Calls macOS libSystem `fma(a, b, c)` (emits hardware ARM64 `fmadd`) for every fused
+    multiply-add emitted in `silicon/build_coint.py:emit_log_f64` so rounding matches the
+    native ARM64 routine bit-for-bit.
+    """
+    libm = ctypes.CDLL(None)
+    c_fma = libm.fma
+    c_fma.argtypes = (ctypes.c_double, ctypes.c_double, ctypes.c_double)
+    c_fma.restype = ctypes.c_double
+
     LN2_HI = 0.693147180369123816490
     LN2_LO = 1.90821492927058770002e-10
-    SQRT2 = math.sqrt(2.0)
+    SQRT2 = 1.4142135623730950488016887242097
+    COEFFS = tuple(1.0 / float(k) for k in (17, 15, 13, 11, 9, 7, 5, 3))
 
-    def _log_model(x: float) -> float:
+    def _log_fused(x: float) -> float:
         bits = struct.unpack("<Q", struct.pack("<d", x))[0]
         e = ((bits >> 52) & 0x7FF) - 1023
         m = struct.unpack("<d", struct.pack("<Q", (bits & 0x000FFFFFFFFFFFFF) | 0x3FF0000000000000))[0]
@@ -263,11 +286,14 @@ def _measure_log_ulp_model() -> dict:
         u = (m - 1.0) / (m + 1.0)
         w = u * u
         p = 1.0 / 19.0
-        for d in (17.0, 15.0, 13.0, 11.0, 9.0, 7.0, 5.0, 3.0):
-            p = (1.0 / d) + w * p
-        r = 2.0 * u * w * p + 2.0 * u
+        for ck in COEFFS:
+            p = c_fma(w, p, ck)
+        two_u = u * 2.0
+        two_u_w = two_u * w
+        ln_m = c_fma(two_u_w, p, two_u)
         ef = float(e)
-        return ef * LN2_HI + (r + ef * LN2_LO)
+        d3 = c_fma(ef, LN2_LO, ln_m)
+        return float(c_fma(ef, LN2_HI, d3))
 
     rng = np.random.default_rng(20261224)
     xs = np.concatenate([
@@ -279,7 +305,7 @@ def _measure_log_ulp_model() -> dict:
     max_rel = 0.0
     for x in xs:
         fx = float(x)
-        got = _log_model(fx)
+        got = _log_fused(fx)
         ref = math.log(fx)
         b1 = struct.unpack("<q", struct.pack("<d", got))[0]
         b2 = struct.unpack("<q", struct.pack("<d", ref))[0]
@@ -287,7 +313,12 @@ def _measure_log_ulp_model() -> dict:
         max_ulp = max(max_ulp, ulp)
         if ref != 0.0:
             max_rel = max(max_rel, abs(got - ref) / abs(ref))
-    return {"samples_tested": len(xs), "max_ulp": int(max_ulp), "max_rel_err": float(max_rel)}
+    return {
+        "arithmetic_model": "hardware IEEE-754 fused multiply-add (libSystem fma matching ARM64 fmadd_d bit-for-bit)",
+        "samples_tested": len(xs),
+        "max_ulp": int(max_ulp),
+        "max_rel_err": float(max_rel),
+    }
 
 
 def _interleaved_native_bench(payload: bytes, trials: int, td: pathlib.Path, tag: str) -> dict:
@@ -409,7 +440,8 @@ def main() -> int:
         td = pathlib.Path(td_s)
         parity_checks: dict[str, dict] = {}
         all_abs_errors: list[float] = []
-        all_rel_errors: list[float] = []
+        all_mixed_errors_cholesky: list[float] = []
+        all_mixed_errors_all_oracles: list[float] = []
         denmark_abs_errors: list[float] = []
         oracle_spread_fred_abs: float | None = None
 
@@ -424,7 +456,10 @@ def main() -> int:
             _, arr_cs, _ = _run_native(BIN_C_SIMD, payload, td, f"m0_{label}_cs")
             adf_a = arr_a[: 5 * 6].reshape(5, 6)
             gls_a = arr_a[5 * 6 : 10 * 6].reshape(5, 6)
+            summary_a = arr_a[10 * 6 : 10 * 6 + 4]
             sm_adf = np.array([adfuller(y_lrm, maxlag=p, regression=sm_reg, autolag=None)[0] for p in range(5)])
+            sm_aic_lag = int(adfuller(y_lrm, maxlag=4, regression=sm_reg, autolag="AIC")[2])
+            sm_bic_lag = int(adfuller(y_lrm, maxlag=4, regression=sm_reg, autolag="BIC")[2])
             np_gls = _dfgls_numpy_oracle(y_lrm, 4, trend=trend_flag)
 
             err_sm_adf = float(np.max(np.abs(adf_a[:, 0] - sm_adf)))
@@ -433,17 +468,23 @@ def main() -> int:
             entry = {
                 "adf_t_arm64": [float(x) for x in adf_a[:, 0]],
                 "dfgls_t_arm64": [float(x) for x in gls_a[:, 0]],
+                "adf_aic_lag_arm64": int(summary_a[0]),
+                "adf_aic_lag_statsmodels": sm_aic_lag,
+                "adf_bic_lag_arm64": int(summary_a[1]),
+                "adf_bic_lag_statsmodels": sm_bic_lag,
                 "max_err_adf_vs_statsmodels": err_sm_adf,
                 "max_err_dfgls_vs_numpy_oracle": err_np_gls,
                 "max_err_vs_c_simd": err_c_simd,
             }
             all_abs_errors.extend([err_sm_adf, err_np_gls, err_c_simd])
             denmark_abs_errors.extend([err_sm_adf, err_np_gls, err_c_simd])
-            all_rel_errors.extend([
-                _max_rel_err(adf_a[:, 0], sm_adf),
-                _max_rel_err(gls_a[:, 0], np_gls),
-                _max_rel_err(arr_a, arr_cs),
-            ])
+            m_list = [
+                _max_mixed_err(adf_a[:, 0], sm_adf),
+                _max_mixed_err(gls_a[:, 0], np_gls),
+                _max_mixed_err(arr_a, arr_cs),
+            ]
+            all_mixed_errors_cholesky.extend(m_list)
+            all_mixed_errors_all_oracles.extend(m_list)
             if stata is not None:
                 sv = stata["values"]
                 st_adf = np.array([sv[f"{st_adf_pfx}{p}"] for p in range(5)])
@@ -454,7 +495,9 @@ def main() -> int:
                 entry["max_err_dfgls_vs_stata"] = err_st_gls
                 all_abs_errors.extend([err_st_adf, err_st_gls])
                 denmark_abs_errors.extend([err_st_adf, err_st_gls])
-                all_rel_errors.extend([_max_rel_err(adf_a[:, 0], st_adf), _max_rel_err(gls_a[1:, 0], st_gls)])
+                st_m = [_max_mixed_err(adf_a[:, 0], st_adf), _max_mixed_err(gls_a[1:, 0], st_gls)]
+                all_mixed_errors_cholesky.extend(st_m)
+                all_mixed_errors_all_oracles.extend(st_m)
             parity_checks[label] = entry
 
         # === 2. Denmark Johansen + Full VECM (K=4, lags=2, r=1, det=1) ===
@@ -480,19 +523,27 @@ def main() -> int:
             "arm64_vs_c_simd": float(np.max(np.abs(arr_da - arr_dcs))),
             "arm64_vs_c_scalar": float(np.max(np.abs(arr_da - arr_dc))),
         }
-        all_rel_errors.extend([
-            _max_rel_err(da["eig"], joh_d.eig),
-            _max_rel_err(da["trace"], joh_d.lr1),
-            _max_rel_err(da["maxeig"], joh_d.lr2),
-            _max_rel_err(da["beta"], vecm_d.beta),
-            _max_rel_err(da["alpha"], vecm_d.alpha),
-            _max_rel_err(da["b2"][:, :K_d], vecm_d.gamma),
-            _max_rel_err(da["b2"][:, K_d:], vecm_d.det_coef),
-            _max_rel_err(da["sigma"], vecm_d.sigma_u),
-            _max_rel_err(da["llf"], vecm_d.llf),
-            _max_rel_err(arr_da, arr_dcs),
-            _max_rel_err(arr_da, arr_dc),
-        ])
+        den_true_rel = {
+            "eig_true_rel_vs_statsmodels": _max_true_rel_err(da["eig"], joh_d.eig),
+            "alpha_true_rel_vs_statsmodels": _max_true_rel_err(da["alpha"], vecm_d.alpha),
+            "sigma_true_rel_vs_statsmodels": _max_true_rel_err(da["sigma"], vecm_d.sigma_u),
+            "beta_free_true_rel_vs_statsmodels": _max_true_rel_err(da["beta"][1:, :], vecm_d.beta[1:, :]),
+        }
+        den_m = [
+            _max_mixed_err(da["eig"], joh_d.eig),
+            _max_mixed_err(da["trace"], joh_d.lr1),
+            _max_mixed_err(da["maxeig"], joh_d.lr2),
+            _max_mixed_err(da["beta"], vecm_d.beta),
+            _max_mixed_err(da["alpha"], vecm_d.alpha),
+            _max_mixed_err(da["b2"][:, :K_d], vecm_d.gamma),
+            _max_mixed_err(da["b2"][:, K_d:], vecm_d.det_coef),
+            _max_mixed_err(da["sigma"], vecm_d.sigma_u),
+            _max_mixed_err(da["llf"], vecm_d.llf),
+            _max_mixed_err(arr_da, arr_dcs),
+            _max_mixed_err(arr_da, arr_dc),
+        ]
+        all_mixed_errors_cholesky.extend(den_m)
+        all_mixed_errors_all_oracles.extend(den_m)
         if stata is not None:
             sv = stata["values"]
             st_de = np.array([sv[f"DEN_EIG_{i}"] for i in range(1, 5)])
@@ -506,11 +557,15 @@ def main() -> int:
             den_errs["beta_vs_stata"] = float(np.max(np.abs(da["beta"][:, 0] - st_db)))
             den_errs["alpha_vs_stata"] = float(np.max(np.abs(da["alpha"][:, 0] - st_da)))
             den_errs["llf_vs_stata"] = float(abs(da["llf"] - sv["DEN_LLF"]))
-            all_rel_errors.extend([
-                _max_rel_err(da["eig"], st_de), _max_rel_err(da["trace"], st_dt),
-                _max_rel_err(da["maxeig"], st_dm), _max_rel_err(da["beta"][:, 0], st_db),
-                _max_rel_err(da["alpha"][:, 0], st_da), _max_rel_err(da["llf"], sv["DEN_LLF"]),
-            ])
+            den_true_rel["eig_true_rel_vs_stata"] = _max_true_rel_err(da["eig"], st_de)
+            den_true_rel["alpha_true_rel_vs_stata"] = _max_true_rel_err(da["alpha"][:, 0], st_da)
+            st_dm_list = [
+                _max_mixed_err(da["eig"], st_de), _max_mixed_err(da["trace"], st_dt),
+                _max_mixed_err(da["maxeig"], st_dm), _max_mixed_err(da["beta"][:, 0], st_db),
+                _max_mixed_err(da["alpha"][:, 0], st_da), _max_mixed_err(da["llf"], sv["DEN_LLF"]),
+            ]
+            all_mixed_errors_cholesky.extend(st_dm_list)
+            all_mixed_errors_all_oracles.extend(st_dm_list)
         all_abs_errors.extend(den_errs.values())
         denmark_abs_errors.extend(den_errs.values())
         parity_checks["denmark_johansen_vecm"] = {
@@ -522,6 +577,7 @@ def main() -> int:
             "alpha": [float(x) for x in da["alpha"][:, 0]],
             "loglik": float(da["llf"]),
             "errors": den_errs,
+            "true_relative_errors": den_true_rel,
         }
 
         # === 3. US FRED KPSW (1991) ADF + DF-GLS + Johansen + Full VECM (K=3, lags=2, r=2, det=1) ===
@@ -536,14 +592,18 @@ def main() -> int:
             "adf_vs_statsmodels": float(np.max(np.abs(adf_f[:, 0] - sm_adf_f))),
             "dfgls_vs_numpy_oracle": float(np.max(np.abs(gls_f[:, 0] - np_gls_f))),
         }
-        all_rel_errors.extend([_max_rel_err(adf_f[:, 0], sm_adf_f), _max_rel_err(gls_f[:, 0], np_gls_f)])
+        fm_ur = [_max_mixed_err(adf_f[:, 0], sm_adf_f), _max_mixed_err(gls_f[:, 0], np_gls_f)]
+        all_mixed_errors_cholesky.extend(fm_ur)
+        all_mixed_errors_all_oracles.extend(fm_ur)
         if stata is not None:
             sv = stata["values"]
             st_fa = np.array([sv[f"FRED_ADF_CT_{p}"] for p in range(9)])
             st_fg = np.array([sv[f"FRED_DFGLS_T_{p}"] for p in range(1, 9)])
             fred_ur_errs["adf_vs_stata"] = float(np.max(np.abs(adf_f[:, 0] - st_fa)))
             fred_ur_errs["dfgls_vs_stata"] = float(np.max(np.abs(gls_f[1:, 0] - st_fg)))
-            all_rel_errors.extend([_max_rel_err(adf_f[:, 0], st_fa), _max_rel_err(gls_f[1:, 0], st_fg)])
+            st_fm_ur = [_max_mixed_err(adf_f[:, 0], st_fa), _max_mixed_err(gls_f[1:, 0], st_fg)]
+            all_mixed_errors_cholesky.extend(st_fm_ur)
+            all_mixed_errors_all_oracles.extend(st_fm_ur)
         all_abs_errors.extend(fred_ur_errs.values())
         parity_checks["fred_log_y_unit_root"] = {
             "adf_t_lags0_8": [float(x) for x in adf_f[:, 0]],
@@ -568,16 +628,24 @@ def main() -> int:
             "llf_vs_statsmodels": float(abs(fa["llf"] - vecm_f.llf)),
             "arm64_vs_c_simd": float(np.max(np.abs(arr_fa - arr_fcs))),
         }
-        all_rel_errors.extend([
-            _max_rel_err(fa["eig"], joh_f.eig),
-            _max_rel_err(fa["trace"], joh_f.lr1),
-            _max_rel_err(fa["maxeig"], joh_f.lr2),
-            _max_rel_err(fa["beta"], vecm_f.beta),
-            _max_rel_err(fa["alpha"], vecm_f.alpha),
-            _max_rel_err(fa["sigma"], vecm_f.sigma_u),
-            _max_rel_err(fa["llf"], vecm_f.llf),
-            _max_rel_err(arr_fa, arr_fcs),
-        ])
+        fred_true_rel = {
+            "eig_true_rel_vs_statsmodels": _max_true_rel_err(fa["eig"], joh_f.eig),
+            "alpha_true_rel_vs_statsmodels": _max_true_rel_err(fa["alpha"], vecm_f.alpha),
+            "sigma_true_rel_vs_statsmodels": _max_true_rel_err(fa["sigma"], vecm_f.sigma_u),
+            "beta_free_true_rel_vs_statsmodels": _max_true_rel_err(fa["beta"][2:, :], vecm_f.beta[2:, :]),
+        }
+        fr_m = [
+            _max_mixed_err(fa["eig"], joh_f.eig),
+            _max_mixed_err(fa["trace"], joh_f.lr1),
+            _max_mixed_err(fa["maxeig"], joh_f.lr2),
+            _max_mixed_err(fa["beta"], vecm_f.beta),
+            _max_mixed_err(fa["alpha"], vecm_f.alpha),
+            _max_mixed_err(fa["sigma"], vecm_f.sigma_u),
+            _max_mixed_err(fa["llf"], vecm_f.llf),
+            _max_mixed_err(arr_fa, arr_fcs),
+        ]
+        all_mixed_errors_cholesky.extend(fr_m)
+        all_mixed_errors_all_oracles.extend(fr_m)
         if stata is not None:
             sv = stata["values"]
             st_fe = np.array([sv[f"FRED_EIG_{i}"] for i in range(1, 4)])
@@ -598,21 +666,27 @@ def main() -> int:
             fred_errs["beta_vs_stata"] = float(np.max(np.abs(fa["beta"] - st_b)))
             fred_errs["alpha_vs_stata"] = float(np.max(np.abs(fa["alpha"] - st_a)))
             fred_errs["llf_vs_stata"] = float(abs(fa["llf"] - sv["FRED_LLF"]))
-            all_rel_errors.extend([
-                _max_rel_err(fa["eig"], st_fe), _max_rel_err(fa["trace"], st_ft),
-                _max_rel_err(fa["maxeig"], st_fm), _max_rel_err(fa["beta"], st_b),
-                _max_rel_err(fa["alpha"], st_a), _max_rel_err(fa["llf"], sv["FRED_LLF"]),
-            ])
+            fred_true_rel["eig_true_rel_vs_stata"] = _max_true_rel_err(fa["eig"], st_fe)
+            fred_true_rel["alpha_true_rel_vs_stata"] = _max_true_rel_err(fa["alpha"], st_a)
+            st_fr_m = [
+                _max_mixed_err(fa["eig"], st_fe), _max_mixed_err(fa["trace"], st_ft),
+                _max_mixed_err(fa["maxeig"], st_fm), _max_mixed_err(fa["beta"], st_b),
+                _max_mixed_err(fa["alpha"], st_a), _max_mixed_err(fa["llf"], sv["FRED_LLF"]),
+            ]
+            all_mixed_errors_cholesky.extend(st_fr_m)
+            all_mixed_errors_all_oracles.extend(st_fr_m)
         all_abs_errors.extend(fred_errs.values())
         parity_checks["fred_kpsw_johansen_vecm"] = {
             "T": T_f, "K": K_f, "lags": 2, "coint_rank": 2,
             "eig": [float(x) for x in fa["eig"]],
             "trace": [float(x) for x in fa["trace"]],
             "maxeig": [float(x) for x in fa["maxeig"]],
+            "asymptotic_cv95_trace_statsmodels": [float(x) for x in joh_f.cvt[:, 1]],
             "beta": fa["beta"].tolist(),
             "alpha": fa["alpha"].tolist(),
             "loglik": float(fa["llf"]),
             "errors": fred_errs,
+            "true_relative_errors": fred_true_rel,
         }
 
         # === 4. Rolling-Window Johansen Parity across ALL 240 FRED windows ===
@@ -623,9 +697,10 @@ def main() -> int:
         n_win = int(oh_r[5])
         roll_a = arr_ra.reshape(n_win, 3 * K_f)
         max_roll_sm_err = 0.0
-        max_roll_sm_rel = 0.0
-        max_roll_lapack_rel = 0.0
-        max_lapack_vs_sm_rel = 0.0
+        max_roll_sm_mixed = 0.0
+        max_roll_sm_win = -1
+        max_roll_lapack_mixed = 0.0
+        max_lapack_vs_sm_mixed = 0.0
         for wi in range(n_win):
             Yw = Y_fred[wi : wi + win_len]
             jw = coint_johansen(Yw, det_order=0, k_ar_diff=1)
@@ -645,55 +720,66 @@ def main() -> int:
             tr_lap = np.cumsum((-T_w * np.log(1.0 - evw))[::-1])[::-1]
 
             e = float(np.max(np.abs(roll_a[wi, K_f : 2 * K_f] - jw.lr1)))
-            er = _max_rel_err(roll_a[wi, K_f : 2 * K_f], jw.lr1)
-            el = _max_rel_err(roll_a[wi, K_f : 2 * K_f], tr_lap)
-            ls = _max_rel_err(tr_lap, jw.lr1)
+            er = _max_mixed_err(roll_a[wi, K_f : 2 * K_f], jw.lr1)
+            el = _max_mixed_err(roll_a[wi, K_f : 2 * K_f], tr_lap)
+            ls = _max_mixed_err(tr_lap, jw.lr1)
             max_roll_sm_err = max(max_roll_sm_err, e)
-            max_roll_sm_rel = max(max_roll_sm_rel, er)
-            max_roll_lapack_rel = max(max_roll_lapack_rel, el)
-            max_lapack_vs_sm_rel = max(max_lapack_vs_sm_rel, ls)
+            if er > max_roll_sm_mixed:
+                max_roll_sm_mixed = er
+                max_roll_sm_win = wi
+            max_roll_lapack_mixed = max(max_roll_lapack_mixed, el)
+            max_lapack_vs_sm_mixed = max(max_lapack_vs_sm_mixed, ls)
         err_roll_cs = float(np.max(np.abs(arr_ra - arr_rcs)))
         all_abs_errors.extend([max_roll_sm_err, err_roll_cs])
-        all_rel_errors.extend([max_roll_lapack_rel, _max_rel_err(arr_ra, arr_rcs)])
+        all_mixed_errors_cholesky.extend([max_roll_lapack_mixed, _max_mixed_err(arr_ra, arr_rcs)])
+        all_mixed_errors_all_oracles.extend([max_roll_lapack_mixed, max_roll_sm_mixed, _max_mixed_err(arr_ra, arr_rcs)])
         parity_checks["fred_rolling_240w"] = {
             "n_windows": n_win,
             "win_len": win_len,
-            "max_trace_rel_err_vs_lapack_chol": max_roll_lapack_rel,
-            "max_trace_err_vs_statsmodels": max_roll_sm_err,
-            "max_trace_rel_err_vs_statsmodels": max_roll_sm_rel,
-            "lapack_vs_statsmodels_spread_rel": max_lapack_vs_sm_rel,
+            "max_trace_mixed_err_vs_lapack_chol": max_roll_lapack_mixed,
+            "max_trace_abs_err_vs_statsmodels": max_roll_sm_err,
+            "max_trace_mixed_err_vs_statsmodels": max_roll_sm_mixed,
+            "worst_statsmodels_window_index": max_roll_sm_win,
+            "worst_statsmodels_window_end_date": str(fred["observation_date"].iloc[max_roll_sm_win + win_len - 1]),
+            "lapack_vs_statsmodels_spread_mixed": max_lapack_vs_sm_mixed,
             "max_err_vs_c_simd": err_roll_cs,
         }
 
-        # === 5. Monte Carlo 10,000-rep Cross-Engine Parity + Empirical Critical Values ===
+        # === 5. Monte Carlo 10,000-rep Cross-Engine Parity + Empirical H0: r=0 Critical Values ===
         p_mc_den = struct.pack("<QQQQQQQQ", IN_MAGIC, 2, 55, 4, 2, 10000, 1, 20261224)
         _, mc_den_a, _ = _run_native(BIN_ARM64, p_mc_den, td, "m2_den_a")
         _, mc_den_cs, _ = _run_native(BIN_C_SIMD, p_mc_den, td, "m2_den_cs")
         err_mc_den = float(np.max(np.abs(mc_den_a - mc_den_cs)))
         all_abs_errors.append(err_mc_den)
-        all_rel_errors.append(_max_rel_err(mc_den_a, mc_den_cs))
+        mc_m = _max_mixed_err(mc_den_a, mc_den_cs)
+        all_mixed_errors_cholesky.append(mc_m)
+        all_mixed_errors_all_oracles.append(mc_m)
         mc_den_mat = mc_den_a.reshape(10000, 8)
 
-        # Also 10,000-rep finite-sample CV for FRED rolling window (T=80, K=3, lags=2, det=1)
+        # Also 10,000-rep finite-sample H0: r=0 CV for FRED rolling window (T=80, K=3, lags=2, det=1)
+        # Retain exact compute-only timing receipt (CNTVCT_EL0 / CNTFRQ_EL0) from this run!
         p_mc_roll = struct.pack("<QQQQQQQQ", IN_MAGIC, 2, 80, 3, 2, 10000, 1, 20261225)
-        _, mc_roll_a, _ = _run_native(BIN_ARM64, p_mc_roll, td, "m2_roll_a")
+        oh_mc_roll, mc_roll_a, _ = _run_native(BIN_ARM64, p_mc_roll, td, "m2_roll_a")
+        roll_mc_compute_ms = float((oh_mc_roll[2] / oh_mc_roll[3]) * 1000.0)
         mc_roll_mat = mc_roll_a.reshape(10000, 6)
         roll_cv95_tr0 = float(np.quantile(mc_roll_mat[:, 0], 0.95))
-        roll_cv95_tr1 = float(np.quantile(mc_roll_mat[:, 1], 0.95))
 
         parity_checks["mc_10k_denmark_T55_K4"] = {
             "n_reps": 10000,
+            "simulated_null_dgp": "driftless Gaussian random walks under H0: r = 0 (K independent I(1) series, no drift, unrestricted constant in VECM)",
             "max_err_arm64_vs_c_simd": err_mc_den,
-            "finite_sample_cv90_trace": [float(x) for x in np.quantile(mc_den_mat[:, :4], 0.90, axis=0)],
-            "finite_sample_cv95_trace": [float(x) for x in np.quantile(mc_den_mat[:, :4], 0.95, axis=0)],
-            "finite_sample_cv99_trace": [float(x) for x in np.quantile(mc_den_mat[:, :4], 0.99, axis=0)],
-            "finite_sample_cv95_maxeig": [float(x) for x in np.quantile(mc_den_mat[:, 4:], 0.95, axis=0)],
+            "finite_sample_r0_trace_cv90": float(np.quantile(mc_den_mat[:, 0], 0.90)),
+            "finite_sample_r0_trace_cv95": float(np.quantile(mc_den_mat[:, 0], 0.95)),
+            "finite_sample_r0_trace_cv99": float(np.quantile(mc_den_mat[:, 0], 0.99)),
+            "finite_sample_r0_maxeig_cv95": float(np.quantile(mc_den_mat[:, 4], 0.95)),
         }
 
         overall_max_abs_err = float(max(all_abs_errors))
-        overall_max_rel_err = float(max(all_rel_errors))
+        overall_max_mixed_err_cholesky = float(max(all_mixed_errors_cholesky))
+        overall_max_mixed_err_all = float(max(all_mixed_errors_all_oracles))
         denmark_max_abs_err = float(max(denmark_abs_errors))
-        parity_class = _classify_parity(overall_max_rel_err)
+        parity_class_all = _classify_parity(overall_max_mixed_err_all)
+        parity_class_cholesky = _classify_parity(overall_max_mixed_err_cholesky)
 
         # === 6. Interleaved Matched Benchmarks ===
         print("Running interleaved benchmarks (15 trials per native engine)...")
@@ -732,15 +818,18 @@ def main() -> int:
             "c_neon_flags": "-O3 -mcpu=native -lm",
             "stata_oracle": stata["version"] if stata else "unavailable",
         },
-        "transcendental_log_f64_accuracy": _measure_log_ulp_model(),
+        "transcendental_log_f64_accuracy": _measure_log_ulp_fused(),
         "parity": {
-            "overall_max_rel_err": overall_max_rel_err,
+            "overall_max_mixed_err": overall_max_mixed_err_all,
+            "overall_max_mixed_err_cholesky_oracles": overall_max_mixed_err_cholesky,
             "overall_max_abs_err": overall_max_abs_err,
             "denmark_max_abs_err": denmark_max_abs_err,
             "oracle_spread_stata_vs_statsmodels_fred_abs": oracle_spread_fred_abs,
-            "parity_class": parity_class,
-            "parity_metric": "max(|got - ref| / max(1, |ref|))",
+            "parity_class": parity_class_all,
+            "parity_class_cholesky_oracles": parity_class_cholesky,
+            "parity_metric": "mixed (bounded) error: max(|got - ref| / max(1, |ref|)); true relative errors reported separately for small quantities",
             "class_threshold_A": 1e-11,
+            "class_threshold_B": 1e-8,
             "checks": parity_checks,
         },
         "benchmarks": {
@@ -758,8 +847,8 @@ def main() -> int:
             "fred_rolling_end_dates": roll_dates,
             "fred_rolling_trace_r0": [float(x) for x in roll_a[:, K_f]],
             "fred_rolling_trace_r1": [float(x) for x in roll_a[:, K_f + 1]],
-            "fred_rolling_cv95_r0_finite_sample": roll_cv95_tr0,
-            "fred_rolling_cv95_r1_finite_sample": roll_cv95_tr1,
+            "fred_rolling_cv95_r0_finite_sample_driftless_mc": roll_cv95_tr0,
+            "fred_rolling_cv95_r0_mc_compute_ms": roll_mc_compute_ms,
             "fred_rolling_cv95_r0_asymptotic": float(joh_f.cvt[0, 1]),
         },
     }
@@ -769,9 +858,9 @@ def main() -> int:
 
     print("\n=== PARITY SUMMARY ===")
     print(
-        f"Overall max rel err: {overall_max_rel_err:.3e} (Denmark max abs: {denmark_max_abs_err:.3e}, "
-        f"FRED+all max abs: {overall_max_abs_err:.3e}, Stata-vs-SM FRED spread: {oracle_spread_fred_abs}) "
-        f"-> Parity Class {parity_class}"
+        f"All-oracle max mixed err: {overall_max_mixed_err_all:.3e} (Class {parity_class_all}, incl. statsmodels rolling w{max_roll_sm_win}) | "
+        f"Cholesky/Stata/C max mixed err: {overall_max_mixed_err_cholesky:.3e} (Class {parity_class_cholesky}) | "
+        f"Denmark max abs: {denmark_max_abs_err:.3e}"
     )
     print(f"Stata oracle: {results['environment']['stata_oracle']}")
     print("\n=== INTERLEAVED BENCHMARK SUMMARY (compute-only median ms) ===")

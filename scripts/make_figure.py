@@ -76,32 +76,34 @@ def main() -> int:
     # Cleanest: plot US KPSW full 1947-2026 AND Denmark 1974-1987 on the SAME real calendar year axis (1947-2027)!
     ax_ect.axhline(0.0, color=MUTED, linewidth=0.9, linestyle="-", alpha=0.55)
     ax_ect.axhspan(-2.0, 2.0, color=CYAN, alpha=0.06)
-    ax_ect.plot(fred_x, fred_z, color=CYAN, linewidth=1.6, label="US KPSW Balanced-Growth ECT₁ (1947–2026, r=2)")
-    ax_ect.plot(den_x, den_z, color=PINK, linewidth=2.1, label="Denmark JJ90 Money-Demand ECT (1974–1987, r=1)")
+    ax_ect.plot(fred_x, fred_z, color=CYAN, linewidth=1.6, label="US KPSW ECT₁ of 2 (r=2 imposed, 1947–2026)")
+    ax_ect.plot(den_x, den_z, color=PINK, linewidth=2.1, label="Denmark JJ90 ECT (r=1 imposed, 1974–1987)")
     ax_ect.set_xlim(1946, 2028)
-    ax_ect.set_ylim(-3.8, 4.4)
+    y_min = float(min(np.min(fred_z), np.min(den_z)))
+    y_max = float(max(np.max(fred_z), np.max(den_z)))
+    ax_ect.set_ylim(min(-4.35, y_min - 0.35), max(4.45, y_max + 0.55))
     ax_ect.set_ylabel("Standardized ECT (σ)", fontsize=10, color=FG, fontweight="bold")
-    ax_ect.set_title("A. Cointegrating Equilibrium Residuals (VECM β'Yₜ₋₁)", fontsize=11.5, fontweight="bold", loc="left", pad=9, color=FG)
-    ax_ect.legend(loc="upper left", frameon=True, facecolor=BG, edgecolor=GRID, fontsize=8.4)
+    ax_ect.set_title("A. Standardized Cointegrating Residuals (VECM β'Yₜ₋₁, unclipped)", fontsize=11.3, fontweight="bold", loc="left", pad=9, color=FG)
+    ax_ect.legend(loc="upper left", frameon=True, facecolor=BG, edgecolor=GRID, fontsize=8.2)
 
     # --- Panel B (bottom-left): Rolling 80-Quarter Johansen Trace Test (US KPSW 1947-2026) ---
     roll_tr0 = np.array(fs["fred_rolling_trace_r0"], dtype=float)
     roll_tr1 = np.array(fs["fred_rolling_trace_r1"], dtype=float)
-    cv95_fs = float(fs["fred_rolling_cv95_r0_finite_sample"])
+    cv95_fs = float(fs["fred_rolling_cv95_r0_finite_sample_driftless_mc"])
     cv95_as = float(fs["fred_rolling_cv95_r0_asymptotic"])
     roll_years = np.array([int(d[:4]) + (int(d[5:7]) - 1) / 12.0 for d in fs["fred_rolling_end_dates"]])
 
     ax_roll.plot(roll_years, roll_tr0, color=CYAN, linewidth=1.9, label="Rolling Trace H₀: r = 0 (80Q window)")
-    ax_roll.plot(roll_years, roll_tr1, color=EMERALD, linewidth=1.35, alpha=0.85, label="Rolling Trace H₀: r ≤ 1")
-    ax_roll.axhline(cv95_fs, color=PINK, linewidth=1.4, linestyle="--", label=f"95% Finite-Sample MC CV (T=80): {cv95_fs:.1f}")
-    ax_roll.axhline(cv95_as, color=AMBER, linewidth=1.2, linestyle=":", label=f"95% Asymptotic CV (K=3): {cv95_as:.1f}")
+    ax_roll.plot(roll_years, roll_tr1, color=EMERALD, linewidth=1.35, alpha=0.85, label="Rolling Trace H₀: r ≤ 1 (no MC CV plotted)")
+    ax_roll.axhline(cv95_fs, color=PINK, linewidth=1.4, linestyle="--", label=f"H₀: r = 0 95% Driftless MC CV (10k, T=80): {cv95_fs:.1f}")
+    ax_roll.axhline(cv95_as, color=AMBER, linewidth=1.2, linestyle=":", label=f"H₀: r = 0 95% Asymptotic CV (K=3): {cv95_as:.1f}")
     ax_roll.fill_between(roll_years, cv95_fs, roll_tr0, where=(roll_tr0 >= cv95_fs), color=CYAN, alpha=0.14)
     ax_roll.set_xlim(float(roll_years[0]) - 1.0, float(roll_years[-1]) + 1.5)
-    ax_roll.set_ylim(0, max(float(np.max(roll_tr0)) * 1.15, 75.0))
+    ax_roll.set_ylim(0, max(float(np.max(roll_tr0)) * 1.18, 78.0))
     ax_roll.set_xlabel("Rolling Window End Year (Quarterly BEA/FRED)", fontsize=10, color=FG)
     ax_roll.set_ylabel("Johansen Trace Statistic", fontsize=10, color=FG, fontweight="bold")
-    ax_roll.set_title("B. Rolling Johansen Trace Trajectory vs 10k-Rep MC Critical Value", fontsize=11.5, fontweight="bold", loc="left", pad=9, color=FG)
-    ax_roll.legend(loc="upper right", frameon=True, facecolor=BG, edgecolor=GRID, fontsize=8.0, ncol=1)
+    ax_roll.set_title("B. Rolling Johansen Trace vs H₀: r = 0 Critical Values (Driftless MC & Asymptotic)", fontsize=11.0, fontweight="bold", loc="left", pad=9, color=FG)
+    ax_roll.legend(loc="upper right", frameon=True, facecolor=BG, edgecolor=GRID, fontsize=7.6, ncol=1)
 
     # --- Panel C (right): Matched Throughput (reps/sec or windows/sec, log scale) ---
     w_specs = [
@@ -159,8 +161,9 @@ def main() -> int:
 
     fig.suptitle(
         f"coint-silicon — Raw ARM64+NEON Cointegration & VECM on {env['cpu']} "
-        f"(Class {parity['parity_class']}, max rel |err| = {parity['overall_max_rel_err']:.2e})",
-        fontsize=13.5,
+        f"(Class {parity['parity_class_cholesky_oracles']} vs LAPACK/Stata/C: {parity['overall_max_mixed_err_cholesky_oracles']:.2e}; "
+        f"Class {parity['parity_class']} incl. SM rolling: {parity['overall_max_mixed_err']:.2e})",
+        fontsize=12.2,
         fontweight="bold",
         color=FG,
         y=0.975,

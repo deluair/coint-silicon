@@ -490,6 +490,7 @@ static int run_mode0(
     double best_adf_aic = 1e300, best_adf_bic = 1e300;
     size_t best_adf_aic_p = 0, best_adf_bic_p = 0;
 
+    size_t n_common = T - 1 - max_lag;
     for (size_t p = 0; p <= max_lag; ++p) {
         size_t n_eff = T - 1 - p;
         memcpy(X, y + p, n_eff * sizeof(double));
@@ -500,9 +501,21 @@ static int run_mode0(
         double tstat, gamma, se, rss;
         int rc = ols_unit_root(X, dy + p, n_eff, S, m, res, &tstat, &gamma, &se, &rss);
         if (rc != 0) return rc;
-        double ln_s2 = log(rss / (double)n_eff);
-        double aic = ln_s2 + 2.0 * (double)m / (double)n_eff;
-        double bic = ln_s2 + (double)m * log((double)n_eff) / (double)n_eff;
+
+        double rss_common = rss;
+        if (p < max_lag) {
+            memcpy(X, y + max_lag, n_common * sizeof(double));
+            for (size_t j = 1; j <= p; ++j) memcpy(X + j * S, dy + (max_lag - j), n_common * sizeof(double));
+            size_t mc = 1 + p;
+            if (det_mode >= 1) { double *xc = X + mc * S; for (size_t i = 0; i < n_common; ++i) xc[i] = 1.0; mc++; }
+            if (det_mode == 2) { double *xt = X + mc * S; for (size_t i = 0; i < n_common; ++i) xt[i] = (double)(i + 1); mc++; }
+            double t_c, g_c, se_c;
+            rc = ols_unit_root(X, dy + max_lag, n_common, S, mc, res, &t_c, &g_c, &se_c, &rss_common);
+            if (rc != 0) return rc;
+        }
+        double ln_s2 = log(rss_common / (double)n_common);
+        double aic = ln_s2 + 2.0 * (double)m / (double)n_common;
+        double bic = ln_s2 + (double)m * log((double)n_common) / (double)n_common;
         *cur++ = tstat; *cur++ = gamma; *cur++ = se; *cur++ = aic; *cur++ = bic; *cur++ = rss;
         if (aic < best_adf_aic) { best_adf_aic = aic; best_adf_aic_p = p; }
         if (bic < best_adf_bic) { best_adf_bic = bic; best_adf_bic_p = p; }
@@ -577,7 +590,8 @@ int main(int argc, char **argv) {
     const uint64_t *hdr = (const uint64_t *)in_map;
     if (hdr[0] != IN_MAGIC) return 10;
     uint64_t mode = hdr[1], T = hdr[2], p1 = hdr[3], p2 = hdr[4], p3 = hdr[5], p4 = hdr[6], p5 = hdr[7];
-    if (mode > 3 || T < 8 || T > 1000000ULL) return 12;
+    if (mode > 3) return 11;
+    if (T < 8 || T > 1000000ULL) return 12;
 
     uint64_t *out_buf = NULL;
     size_t out_bytes = 0;
@@ -604,7 +618,7 @@ int main(int argc, char **argv) {
         size_t K = (size_t)p1, lags = (size_t)p2, r = (size_t)p3, det_mode = (size_t)p4;
         if (K < 2 || K > 8 || lags < 1 || lags > 8 || r < 1 || r > K || det_mode > 1) return 12;
         size_t M2 = K * (lags - 1) + det_mode;
-        if (M2 > 64 || T < M2 + K + lags + 2 || fsz < 64 + T * K * 8) return 12;
+        if (M2 > 64 || T < M2 + 2 * K + lags || fsz < 64 + T * K * 8) return 12;
         const double *Y = (const double *)((const uint8_t *)in_map + 64);
         if (check_finite_arr(Y, (size_t)T * K) != 0) return 13;
         size_t S = ((size_t)T + 3) & ~3ULL;
@@ -628,7 +642,8 @@ int main(int argc, char **argv) {
     } else if (mode == 2) {
         size_t K = (size_t)p1, lags = (size_t)p2, n_reps = (size_t)p3, det_mode = (size_t)p4;
         if (K < 1 || K > 6 || lags < 1 || lags > 4 || n_reps < 1 || n_reps > 1000000 || det_mode > 1) return 12;
-        if (T < K * lags + 5) return 12;
+        size_t M2 = K * (lags - 1) + det_mode;
+        if (T < M2 + 2 * K + lags) return 12;
         size_t S = ((size_t)T + 3) & ~3ULL;
         double *Y_sim = aligned_alloc(64, (((size_t)T * K + 7) & ~7ULL) * sizeof(double));
         double *col_mem = aligned_alloc(64, 64 * S * sizeof(double));
@@ -680,7 +695,7 @@ int main(int argc, char **argv) {
         size_t K = (size_t)p1, lags = (size_t)p2, win_len = (size_t)p3, det_mode = (size_t)p4, win_step = (size_t)p5;
         if (K < 2 || K > 8 || lags < 1 || lags > 8 || det_mode > 1 || win_step < 1 || win_len > T) return 12;
         size_t M2 = K * (lags - 1) + det_mode;
-        if (M2 > 64 || win_len < M2 + K + lags + 2 || fsz < 64 + T * K * 8) return 12;
+        if (M2 > 64 || win_len < M2 + 2 * K + lags || fsz < 64 + T * K * 8) return 12;
         const double *Y = (const double *)((const uint8_t *)in_map + 64);
         if (check_finite_arr(Y, (size_t)T * K) != 0) return 13;
         size_t n_win = ((size_t)T - win_len) / win_step + 1;

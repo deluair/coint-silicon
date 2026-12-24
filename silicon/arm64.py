@@ -37,6 +37,14 @@ COND = {
 }
 
 
+def _check_gp(r: int, allow_31: bool = False) -> int:
+    """Validate a general-purpose register index (rejects REG-31 SP/XZR unless explicit)."""
+    hi = 31 if allow_31 else 30
+    if not (0 <= r <= hi):
+        raise ValueError(f"Invalid GP register index {r} (allow_31={allow_31})")
+    return r & 0x1F
+
+
 def _check_reg(r: int, allow_31: bool = True) -> int:
     hi = 31 if allow_31 else 30
     if not (0 <= r <= hi):
@@ -95,17 +103,17 @@ class Arm64Asm:
     def movz(self, rd: int, imm16: int, shift: int = 0) -> None:
         hw = shift // 16
         assert shift in (0, 16, 32, 48)
-        self.emit(0xD2800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | _check_reg(rd))
+        self.emit(0xD2800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | _check_gp(rd))
 
     def movk(self, rd: int, imm16: int, shift: int = 0) -> None:
         hw = shift // 16
         assert shift in (0, 16, 32, 48)
-        self.emit(0xF2800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | _check_reg(rd))
+        self.emit(0xF2800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | _check_gp(rd))
 
     def movn(self, rd: int, imm16: int, shift: int = 0) -> None:
         hw = shift // 16
         assert shift in (0, 16, 32, 48)
-        self.emit(0x92800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | _check_reg(rd))
+        self.emit(0x92800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | _check_gp(rd))
 
     def mov_imm64(self, rd: int, val: int) -> None:
         """Load any 64-bit integer constant in 1-4 instructions."""
@@ -174,66 +182,77 @@ class Arm64Asm:
 
     def add(self, rd: int, rn: int, rm: int, shift_lsl: int = 0) -> None:
         assert 0 <= shift_lsl < 64
-        w = 0x8B000000 | (_check_reg(rm) << 16) | (shift_lsl << 10) | (_check_reg(rn) << 5) | _check_reg(rd)
+        w = 0x8B000000 | (_check_gp(rm) << 16) | (shift_lsl << 10) | (_check_gp(rn) << 5) | _check_gp(rd)
         self.emit(w)
 
-    def sub(self, rd: int, rn: int, rm: int, shift_lsl: int = 0) -> None:
+    def sub(self, rd: int, rn: int, rm: int, shift_lsl: int = 0, allow_xzr_rn: bool = False) -> None:
         assert 0 <= shift_lsl < 64
-        w = 0xCB000000 | (_check_reg(rm) << 16) | (shift_lsl << 10) | (_check_reg(rn) << 5) | _check_reg(rd)
+        w = (
+            0xCB000000
+            | (_check_gp(rm) << 16)
+            | (shift_lsl << 10)
+            | (_check_gp(rn, allow_31=allow_xzr_rn) << 5)
+            | _check_gp(rd)
+        )
         self.emit(w)
 
-    def subs(self, rd: int, rn: int, rm: int) -> None:
-        self.emit(0xEB000000 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+    def subs(self, rd: int, rn: int, rm: int, allow_xzr_rd: bool = False) -> None:
+        self.emit(
+            0xEB000000
+            | (_check_gp(rm) << 16)
+            | (_check_gp(rn) << 5)
+            | _check_gp(rd, allow_31=allow_xzr_rd)
+        )
 
     def cmp(self, rn: int, rm: int) -> None:
-        self.subs(XZR, rn, rm)
+        self.subs(XZR, rn, rm, allow_xzr_rd=True)
 
     def mul(self, rd: int, rn: int, rm: int) -> None:
         # MADD Xd, Xn, Xm, XZR
-        self.emit(0x9B007C00 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+        self.emit(0x9B007C00 | (_check_gp(rm) << 16) | (_check_gp(rn) << 5) | _check_gp(rd))
 
     def madd(self, rd: int, rn: int, rm: int, ra: int) -> None:
         w = (
             0x9B000000
-            | (_check_reg(rm) << 16)
-            | (_check_reg(ra) << 10)
-            | (_check_reg(rn) << 5)
-            | _check_reg(rd)
+            | (_check_gp(rm) << 16)
+            | (_check_gp(ra) << 10)
+            | (_check_gp(rn) << 5)
+            | _check_gp(rd)
         )
         self.emit(w)
 
     def msub(self, rd: int, rn: int, rm: int, ra: int) -> None:
         w = (
             0x9B008000
-            | (_check_reg(rm) << 16)
-            | (_check_reg(ra) << 10)
-            | (_check_reg(rn) << 5)
-            | _check_reg(rd)
+            | (_check_gp(rm) << 16)
+            | (_check_gp(ra) << 10)
+            | (_check_gp(rn) << 5)
+            | _check_gp(rd)
         )
         self.emit(w)
 
     def udiv(self, rd: int, rn: int, rm: int) -> None:
-        self.emit(0x9AC00800 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+        self.emit(0x9AC00800 | (_check_gp(rm) << 16) | (_check_gp(rn) << 5) | _check_gp(rd))
 
     def sdiv(self, rd: int, rn: int, rm: int) -> None:
-        self.emit(0x9AC00C00 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+        self.emit(0x9AC00C00 | (_check_gp(rm) << 16) | (_check_gp(rn) << 5) | _check_gp(rd))
 
     def and_reg(self, rd: int, rn: int, rm: int) -> None:
-        self.emit(0x8A000000 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+        self.emit(0x8A000000 | (_check_gp(rm) << 16) | (_check_gp(rn) << 5) | _check_gp(rd))
 
     def orr_reg(self, rd: int, rn: int, rm: int, shift_lsl: int = 0) -> None:
         assert 0 <= shift_lsl < 64
-        w = 0xAA000000 | (_check_reg(rm) << 16) | (shift_lsl << 10) | (_check_reg(rn) << 5) | _check_reg(rd)
+        w = 0xAA000000 | (_check_gp(rm) << 16) | (shift_lsl << 10) | (_check_gp(rn) << 5) | _check_gp(rd)
         self.emit(w)
 
     def orr_reg_lsr(self, rd: int, rn: int, rm: int, shift_lsr: int) -> None:
         assert 0 <= shift_lsr < 64
-        w = 0xAA400000 | (_check_reg(rm) << 16) | (shift_lsr << 10) | (_check_reg(rn) << 5) | _check_reg(rd)
+        w = 0xAA400000 | (_check_gp(rm) << 16) | (shift_lsr << 10) | (_check_gp(rn) << 5) | _check_gp(rd)
         self.emit(w)
 
     def eor_reg(self, rd: int, rn: int, rm: int, shift_lsl: int = 0) -> None:
         assert 0 <= shift_lsl < 64
-        w = 0xCA000000 | (_check_reg(rm) << 16) | (shift_lsl << 10) | (_check_reg(rn) << 5) | _check_reg(rd)
+        w = 0xCA000000 | (_check_gp(rm) << 16) | (shift_lsl << 10) | (_check_gp(rn) << 5) | _check_gp(rd)
         self.emit(w)
 
     def lsl_imm(self, rd: int, rn: int, shift: int) -> None:
@@ -241,33 +260,33 @@ class Arm64Asm:
         assert 1 <= shift <= 63
         immr = (-shift) & 63
         imms = 63 - shift
-        self.emit(0xD3400000 | (immr << 16) | (imms << 10) | (_check_reg(rn) << 5) | _check_reg(rd))
+        self.emit(0xD3400000 | (immr << 16) | (imms << 10) | (_check_gp(rn) << 5) | _check_gp(rd))
 
     def lsr_imm(self, rd: int, rn: int, shift: int) -> None:
         # UBFM Xd, Xn, #shift, #63
         assert 1 <= shift <= 63
-        self.emit(0xD340FC00 | (shift << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+        self.emit(0xD340FC00 | (shift << 16) | (_check_gp(rn) << 5) | _check_gp(rd))
 
     def ror_imm(self, rd: int, rn: int, shift: int) -> None:
         # EXTR Xd, Xn, Xn, #shift
         assert 0 <= shift <= 63
         self.emit(
-            0x93C00000 | (_check_reg(rn) << 16) | (shift << 10) | (_check_reg(rn) << 5) | _check_reg(rd)
+            0x93C00000 | (_check_gp(rn) << 16) | (shift << 10) | (_check_gp(rn) << 5) | _check_gp(rd)
         )
 
     def neg(self, rd: int, rm: int) -> None:
-        self.sub(rd, XZR, rm)
+        self.sub(rd, XZR, rm, allow_xzr_rn=True)
 
     def asr_imm(self, rd: int, rn: int, shift: int) -> None:
         # SBFM Xd, Xn, #shift, #63
         assert 1 <= shift <= 63
-        self.emit(0x9340FC00 | (shift << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+        self.emit(0x9340FC00 | (shift << 16) | (_check_gp(rn) << 5) | _check_gp(rd))
 
     def ubfx(self, rd: int, rn: int, lsb: int, width: int) -> None:
         # UBFM Xd, Xn, #lsb, #(lsb + width - 1)
         assert 0 <= lsb < 64 and 1 <= width <= 64 - lsb
         imms = lsb + width - 1
-        self.emit(0xD3400000 | (lsb << 16) | (imms << 10) | (_check_reg(rn) << 5) | _check_reg(rd))
+        self.emit(0xD3400000 | (lsb << 16) | (imms << 10) | (_check_gp(rn) << 5) | _check_gp(rd))
 
     def cset(self, rd: int, cond: str) -> None:
         """CSET Xd, cond (CSINC Xd, XZR, XZR, invert(cond))."""

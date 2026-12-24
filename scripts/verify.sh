@@ -48,12 +48,25 @@ clang -O3 -mcpu=native -Wall -Wextra baselines/c/coint_c_simd.c -lm -o build/coi
 echo "=== Gate 4/6: Binary Hygiene, REG-31 Scan, Zero-Leak, Parity & Safety Tests ==="
 "$PYTHON" -m pytest -v tests/test_binary_hygiene.py tests/test_parity.py
 
-echo "=== Gate 5/6: Benchmark Artifact & Visual Asset Check ==="
+echo "=== Gate 5/6: Benchmark Artifact, Valid PNG Check & Ruff Lint ==="
 test -s data/benchmark_results.json
 test -s assets/coint_benchmark.png
 test -s assets/header.jpg
+"$PYTHON" -c '
+import pathlib, struct
+p = pathlib.Path("assets/coint_benchmark.png").read_bytes()
+assert p[:8] == b"\x89PNG\r\n\x1a\n", "coint_benchmark.png missing PNG signature"
+w, h = struct.unpack(">II", p[16:24])
+assert w >= 1200 and h >= 600, f"Unexpected figure size {w}x{h}"
+print(f"OK   assets/coint_benchmark.png ({w}x{h} PNG, {len(p):,} bytes)")
+'
 if command -v ruff >/dev/null 2>&1; then
     ruff check silicon/ scripts/ tests/
+elif command -v uvx >/dev/null 2>&1; then
+    uvx ruff check silicon/ scripts/ tests/
+else
+    echo "FAIL: neither ruff nor uvx found on PATH (lint gate cannot be skipped)" >&2
+    exit 1
 fi
 
 echo "=== Gate 6/6: Zero Hosted Workflows & Cost Guard ==="
