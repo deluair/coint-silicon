@@ -1,0 +1,43 @@
+{
+  "generated_utc": "2026-12-24T13:46:33Z",
+  "datasets": {
+    "denmark_jj1990": {
+      "file": "data/denmark_jj1990.csv",
+      "sha256": "44b2d42c6f4b92470cf091d397507c746d6795c446ddfe6307f2e7287f4cd7ee",
+      "rows": 55,
+      "columns": [
+        "period",
+        "LRM",
+        "LRY",
+        "LPY",
+        "IBO",
+        "IDE"
+      ],
+      "date_range": "1974:01 to 1987:03",
+      "source_url": "https://raw.githubusercontent.com/cran/urca/master/data/denmark.rda",
+      "source_rda_sha256": "e5471879d04818b2cd2d57c0cca23b998eb648a780b6a674ac3b4ac6a9d3c5f7",
+      "citation": "Johansen, S. & Juselius, K. (1990), Oxford Bulletin of Economics and Statistics 52(2), 169-210; via CRAN urca."
+    },
+    "fred_kpsw1991": {
+      "file": "data/fred_kpsw1991.csv",
+      "sha256": "c8672e4f09dff6d7cad5963dc7555976bb3a153e77da2563168f58dfe38b9339",
+      "rows": 319,
+      "columns": [
+        "observation_date",
+        "GDPC1",
+        "PCECC96",
+        "GPDIC1",
+        "log_y",
+        "log_c",
+        "log_i"
+      ],
+      "date_range": "1947-01-01 to 2026-07-01",
+      "source_urls": {
+        "GDPC1": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=GDPC1",
+        "PCECC96": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=PCECC96",
+        "GPDIC1": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=GPDIC1"
+      },
+      "citation": "King, R. G., Plosser, C. I., Stock, J. H. & Watson, M. W. (1991), American Economic Review 81(4), 819-840; BEA/FRED live quarterly series."
+    }
+  }
+}
