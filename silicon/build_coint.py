@@ -225,9 +225,6 @@ def emit_log_f64(asm: Arm64Asm) -> None:
     Leaf subroutine: preserves x19-x28, d8-d15; clobbers x9-x12, d0-d7.
     """
     asm.add_f64_const("_log_sqrt2", 1.4142135623730950488016887242097)
-    asm.add_f64_const("_log_half", 0.5)
-    asm.add_f64_const("_log_one", 1.0)
-    asm.add_f64_const("_log_two", 2.0)
     asm.add_f64_const("_log_ln2_hi", 0.693147180369123816490)
     asm.add_f64_const("_log_ln2_lo", 1.90821492927058770002e-10)
     for k in (19, 17, 15, 13, 11, 9, 7, 5, 3):
@@ -246,23 +243,21 @@ def emit_log_f64(asm: Arm64Asm) -> None:
     # e = exp - 1023 (signed in x10)
     asm.sub_imm(10, 10, 1023)
     # mantissa in [1, 2): (bits & 0x000FFFFFFFFFFFFF) | 0x3FF0000000000000
-    asm.mov_imm64(11, 0x000FFFFFFFFFFFFF)
-    asm.and_reg(9, 9, 11)
+    asm.ubfx(9, 9, 0, 52)
     asm.mov_imm64(12, 0x3FF0000000000000)
     asm.orr_reg(9, 9, 12)
     asm.fmov_d_x(1, 9)  # d1 = m in [1, 2)
 
-    # If m >= sqrt(2), m *= 0.5 and e += 1
+    # Branchless range reduction: if m >= sqrt(2), m *= 0.5 and e += 1 (zero branch mispredicts!)
     asm.ldr_d_lit(2, "_log_sqrt2")
+    asm.fmov_d_imm(3, 0x60)  # 0.5
+    asm.fmul_d(3, 1, 3)  # d3 = 0.5 * m
     asm.fcmp_d(1, 2)
-    asm.b_cond("mi", "_log_reduced")
-    asm.ldr_d_lit(3, "_log_half")
-    asm.fmul_d(1, 1, 3)
-    asm.add_imm(10, 10, 1)
-    asm.label("_log_reduced")
+    asm.fcsel_d(1, 1, 3, "mi")  # m < sqrt(2) ? m : 0.5*m
+    asm.cinc(10, 10, "pl")  # m >= sqrt(2) ? e + 1 : e
 
     # u = (m - 1) / (m + 1), w = u * u
-    asm.ldr_d_lit(2, "_log_one")
+    asm.fmov_d_imm(2, 0x70)  # 1.0
     asm.fsub_d(3, 1, 2)  # m - 1
     asm.fadd_d(4, 1, 2)  # m + 1
     asm.fdiv_d(1, 3, 4)  # d1 = u
@@ -275,8 +270,7 @@ def emit_log_f64(asm: Arm64Asm) -> None:
         asm.fmadd_d(3, 2, 3, 4)
 
     # 2*u + (2*u)*w*p
-    asm.ldr_d_lit(4, "_log_two")
-    asm.fmul_d(1, 1, 4)  # d1 = 2*u
+    asm.fadd_d(1, 1, 1)  # d1 = 2*u
     asm.fmul_d(5, 1, 2)  # d5 = 2*u*w
     asm.fmadd_d(3, 5, 3, 1)  # d3 = ln(m)
 
@@ -300,43 +294,44 @@ def emit_dot_neon(asm: Arm64Asm) -> None:
 
     Input:  x0 = a (FP64*), x1 = b (FP64*), x2 = n (uint64)
     Output: d0 = sum_{i=0}^{n-1} a[i] * b[i]
-    Leaf: preserves x19-x28, d8-d15; clobbers x0-x2, v0-v7, v16-v19.
+    Leaf: preserves x3-x28, d8-d15; clobbers x0-x2, v0-v7, v16-v19.
     """
     asm.label("_dot_neon")
-    asm.eor_v16b(0, 0, 0)
-    asm.eor_v16b(1, 1, 1)
-    asm.eor_v16b(2, 2, 2)
-    asm.eor_v16b(3, 3, 3)
+    asm.movi_2d_zero(0)
+    asm.movi_2d_zero(1)
+    asm.movi_2d_zero(2)
+    asm.movi_2d_zero(3)
 
-    # 8 FP64 per iteration (4x 128-bit NEON FMLA.2D with independent accumulators)
+    # 8 FP64 per iteration (single-branch 4x 128-bit NEON FMLA.2D with independent accumulators)
+    asm.subs_imm(2, 2, 8)
+    asm.b_cond("lo", "_dot_tail2_fix")
     asm.label("_dot_loop8")
-    asm.cmp_imm(2, 8)
-    asm.b_cond("lo", "_dot_tail2")
-    asm.ldp_q(4, 5, 0, 0)
-    asm.ldp_q(6, 7, 1, 0)
-    asm.fmla_2d(0, 4, 6)
-    asm.fmla_2d(1, 5, 7)
     asm.ldp_q(16, 17, 0, 32)
     asm.ldp_q(18, 19, 1, 32)
+    asm.ldp_q_post(4, 5, 0, 64)
+    asm.ldp_q_post(6, 7, 1, 64)
+    asm.fmla_2d(0, 4, 6)
+    asm.fmla_2d(1, 5, 7)
     asm.fmla_2d(2, 16, 18)
     asm.fmla_2d(3, 17, 19)
-    asm.add_imm(0, 0, 64)
-    asm.add_imm(1, 1, 64)
-    asm.sub_imm(2, 2, 8)
-    asm.b("_dot_loop8")
+    asm.subs_imm(2, 2, 8)
+    asm.b_cond("hs", "_dot_loop8")
+    asm.label("_dot_tail2_fix")
+    asm.add_imm(2, 2, 8)
 
     # 2 FP64 per iteration
+    asm.subs_imm(2, 2, 2)
+    asm.b_cond("lo", "_dot_reduce_fix")
     asm.label("_dot_tail2")
-    asm.cmp_imm(2, 2)
-    asm.b_cond("lo", "_dot_reduce")
     asm.ldr_q_post(4, 0, 16)
     asm.ldr_q_post(6, 1, 16)
     asm.fmla_2d(0, 4, 6)
-    asm.sub_imm(2, 2, 2)
-    asm.b("_dot_tail2")
+    asm.subs_imm(2, 2, 2)
+    asm.b_cond("hs", "_dot_tail2")
+    asm.label("_dot_reduce_fix")
+    asm.add_imm(2, 2, 2)
 
     # Horizontal reduction of 4 vector accumulators
-    asm.label("_dot_reduce")
     asm.fadd_2d(0, 0, 1)
     asm.fadd_2d(2, 2, 3)
     asm.fadd_2d(0, 0, 2)
@@ -355,40 +350,42 @@ def emit_axpy_neon(asm: Arm64Asm) -> None:
     """Compute y[i] += alpha * x[i] for i=0..n-1 using 4x unrolled 128-bit NEON FMLA.2D.
 
     Input:  x0 = y (FP64*), x1 = x (FP64*), x2 = n (uint64), d0 = alpha
-    Leaf: preserves x19-x28, d8-d15; clobbers x0-x2, v1-v7, v16-v20.
+    Leaf: preserves x3-x28, d8-d15; clobbers x0-x2, v1-v7, v16-v20.
     """
     asm.label("_axpy_neon")
     asm.dup_2d_elem0(20, 0)
 
+    asm.subs_imm(2, 2, 8)
+    asm.b_cond("lo", "_axpy_tail2_fix")
     asm.label("_axpy_loop8")
-    asm.cmp_imm(2, 8)
-    asm.b_cond("lo", "_axpy_tail2")
     asm.ldp_q(1, 2, 0, 0)
     asm.ldp_q(5, 6, 1, 0)
-    asm.fmla_2d(1, 5, 20)
-    asm.fmla_2d(2, 6, 20)
-    asm.stp_q(1, 2, 0, 0)
     asm.ldp_q(3, 4, 0, 32)
     asm.ldp_q(16, 17, 1, 32)
+    asm.fmla_2d(1, 5, 20)
+    asm.fmla_2d(2, 6, 20)
     asm.fmla_2d(3, 16, 20)
     asm.fmla_2d(4, 17, 20)
     asm.stp_q(3, 4, 0, 32)
-    asm.add_imm(0, 0, 64)
+    asm.stp_q_post(1, 2, 0, 64)
     asm.add_imm(1, 1, 64)
-    asm.sub_imm(2, 2, 8)
-    asm.b("_axpy_loop8")
+    asm.subs_imm(2, 2, 8)
+    asm.b_cond("hs", "_axpy_loop8")
+    asm.label("_axpy_tail2_fix")
+    asm.add_imm(2, 2, 8)
 
+    asm.subs_imm(2, 2, 2)
+    asm.b_cond("lo", "_axpy_tail1_fix")
     asm.label("_axpy_tail2")
-    asm.cmp_imm(2, 2)
-    asm.b_cond("lo", "_axpy_tail1")
     asm.ldr_q(1, 0, 0)
     asm.ldr_q_post(5, 1, 16)
     asm.fmla_2d(1, 5, 20)
     asm.str_q_post(1, 0, 16)
-    asm.sub_imm(2, 2, 2)
-    asm.b("_axpy_tail2")
+    asm.subs_imm(2, 2, 2)
+    asm.b_cond("hs", "_axpy_tail2")
+    asm.label("_axpy_tail1_fix")
+    asm.add_imm(2, 2, 2)
 
-    asm.label("_axpy_tail1")
     asm.cbz(2, "_axpy_done")
     asm.ldr_d(1, 0, 0)
     asm.ldr_d(5, 1, 0)
@@ -402,22 +399,33 @@ def emit_copy_f64_neon(asm: Arm64Asm) -> None:
     """Copy n FP64 elements from src (x1) to dst (x0) using 128-bit NEON ldp_q/stp_q.
 
     Input: x0 = dst, x1 = src, x2 = n
-    Leaf: clobbers x0-x2, v0-v3.
+    Leaf: preserves x3-x28, d8-d15; clobbers x0-x2, v0-v3.
     """
     asm.label("_copy_f64_neon")
-    asm.label("_cpy_loop4")
-    asm.cmp_imm(2, 4)
-    asm.b_cond("lo", "_cpy_tail1")
+    asm.subs_imm(2, 2, 8)
+    asm.b_cond("lo", "_cpy_tail4_fix")
+    asm.label("_cpy_loop8")
+    asm.ldp_q_post(0, 1, 1, 32)
+    asm.ldp_q_post(2, 3, 1, 32)
+    asm.stp_q_post(0, 1, 0, 32)
+    asm.stp_q_post(2, 3, 0, 32)
+    asm.subs_imm(2, 2, 8)
+    asm.b_cond("hs", "_cpy_loop8")
+    asm.label("_cpy_tail4_fix")
+    asm.add_imm(2, 2, 8)
+    asm.subs_imm(2, 2, 4)
+    asm.b_cond("lo", "_cpy_tail1_fix")
     asm.ldp_q_post(0, 1, 1, 32)
     asm.stp_q_post(0, 1, 0, 32)
-    asm.sub_imm(2, 2, 4)
-    asm.b("_cpy_loop4")
-    asm.label("_cpy_tail1")
+    asm.subs_imm(2, 2, 4)
+    asm.label("_cpy_tail1_fix")
+    asm.add_imm(2, 2, 4)
     asm.cbz(2, "_cpy_done")
+    asm.label("_cpy_tail1")
     asm.ldr_d_post(0, 1, 8)
     asm.str_d_post(0, 0, 8)
-    asm.sub_imm(2, 2, 1)
-    asm.b("_cpy_tail1")
+    asm.subs_imm(2, 2, 1)
+    asm.b_cond("ne", "_cpy_tail1")
     asm.label("_cpy_done")
     asm.ret()
 
@@ -434,43 +442,41 @@ def emit_chol_decomp(asm: Arm64Asm) -> None:
     """
     asm.add_f64_const("_chol_eps", 1e-15)
     asm.label("_chol_decomp")
-    # Zero L_out first if distinct, or we write all upper entries = 0 explicitly
-    # Registers: x0=A, x1=L, x2=n, x3=i, x4=j, x5=k, x6=row_i_off, x7=row_j_off, x8=idx
+    # Registers: x0=A, x1=L, x2=n, x3=i, x4=j, x5=k, x6=A_row_i, x7=L_row_i, x8=L_row_j, x11=n*8
+    asm.lsl_imm(11, 2, 3)  # row_bytes = n * 8
+    asm.mov(6, 0)  # A_row_i
+    asm.mov(7, 1)  # L_row_i
     asm.movz(3, 0)  # i = 0
     asm.label("_chol_i")
     asm.cmp(3, 2)
     asm.b_cond("hs", "_chol_ok")
-    asm.mul(6, 3, 2)  # row_i = i * n
 
+    asm.mov(8, 1)  # L_row_j = L
     asm.movz(4, 0)  # j = 0
     asm.label("_chol_j")
     asm.cmp(4, 3)
     asm.b_cond("hi", "_chol_zero_upper")
 
-    # s = A[i*n + j] - sum_{k=0}^{j-1} L[i*n + k] * L[j*n + k]
-    asm.add(8, 6, 4)
-    asm.ldr_d_reg_lsl3(0, 0, 8)  # d0 = A[i,j]
-    asm.mul(7, 4, 2)  # row_j = j * n
+    # s = A[i,j] - sum_{k=0}^{j-1} L[i,k] * L[j,k]
+    asm.ldr_d_reg_lsl3(0, 6, 4)  # d0 = A[i,j]
+    asm.cbz(4, "_chol_k_done")
     asm.movz(5, 0)  # k = 0
     asm.label("_chol_k")
-    asm.cmp(5, 4)
-    asm.b_cond("hs", "_chol_k_done")
-    asm.add(9, 6, 5)
-    asm.ldr_d_reg_lsl3(1, 1, 9)  # L[i,k]
-    asm.add(10, 7, 5)
-    asm.ldr_d_reg_lsl3(2, 1, 10)  # L[j,k]
+    asm.ldr_d_reg_lsl3(1, 7, 5)  # L[i,k]
+    asm.ldr_d_reg_lsl3(2, 8, 5)  # L[j,k]
     asm.fmsub_d(0, 1, 2, 0)  # d0 -= L[i,k] * L[j,k]
     asm.add_imm(5, 5, 1)
-    asm.b("_chol_k")
+    asm.cmp(5, 4)
+    asm.b_cond("lo", "_chol_k")
 
     asm.label("_chol_k_done")
     asm.cmp(3, 4)
     asm.b_cond("eq", "_chol_diag")
     # Off-diagonal: L[i,j] = s / L[j,j]
-    asm.add(9, 7, 4)
-    asm.ldr_d_reg_lsl3(1, 1, 9)  # L[j,j]
+    asm.ldr_d_reg_lsl3(1, 8, 4)  # L[j,j]
     asm.fdiv_d(0, 0, 1)
-    asm.str_d_reg_lsl3(0, 1, 8)
+    asm.str_d_reg_lsl3(0, 7, 4)
+    asm.add(8, 8, 11)
     asm.add_imm(4, 4, 1)
     asm.b("_chol_j")
 
@@ -484,22 +490,22 @@ def emit_chol_decomp(asm: Arm64Asm) -> None:
 
     asm.label("_chol_diag_ok")
     asm.fsqrt_d(0, 0)
-    asm.str_d_reg_lsl3(0, 1, 8)
+    asm.str_d_reg_lsl3(0, 7, 4)
     asm.add_imm(4, 4, 1)
-    asm.b("_chol_j")
 
     # Zero upper triangle j = i+1 .. n-1
     asm.label("_chol_zero_upper")
-    asm.eor_v16b(3, 3, 3)
+    asm.movi_2d_zero(3)
     asm.label("_chol_zu_loop")
     asm.cmp(4, 2)
     asm.b_cond("hs", "_chol_i_next")
-    asm.add(8, 6, 4)
-    asm.str_d_reg_lsl3(3, 1, 8)
+    asm.str_d_reg_lsl3(3, 7, 4)
     asm.add_imm(4, 4, 1)
     asm.b("_chol_zu_loop")
 
     asm.label("_chol_i_next")
+    asm.add(6, 6, 11)
+    asm.add(7, 7, 11)
     asm.add_imm(3, 3, 1)
     asm.b("_chol_i")
 
@@ -515,53 +521,53 @@ def emit_chol_solve_vec(asm: Arm64Asm) -> None:
     Leaf: preserves x19-x28, d8-d15.
     """
     asm.label("_chol_solve_vec")
+    asm.lsl_imm(11, 3, 3)  # row_bytes = n * 8
     # Forward substitution: L * y = b (store y in x_out)
+    asm.mov(6, 0)  # L_row_i = L
     asm.movz(4, 0)  # i = 0
     asm.label("_cs_fwd_i")
     asm.cmp(4, 3)
     asm.b_cond("hs", "_cs_bwd_start")
     asm.ldr_d_reg_lsl3(0, 1, 4)  # d0 = b[i]
-    asm.mul(6, 4, 3)  # i*n
+    asm.cbz(4, "_cs_fwd_div")
     asm.movz(5, 0)  # k = 0
     asm.label("_cs_fwd_k")
-    asm.cmp(5, 4)
-    asm.b_cond("hs", "_cs_fwd_div")
-    asm.add(7, 6, 5)
-    asm.ldr_d_reg_lsl3(1, 0, 7)  # L[i,k]
+    asm.ldr_d_reg_lsl3(1, 6, 5)  # L[i,k]
     asm.ldr_d_reg_lsl3(2, 2, 5)  # y[k]
     asm.fmsub_d(0, 1, 2, 0)
     asm.add_imm(5, 5, 1)
-    asm.b("_cs_fwd_k")
+    asm.cmp(5, 4)
+    asm.b_cond("lo", "_cs_fwd_k")
     asm.label("_cs_fwd_div")
-    asm.add(7, 6, 4)
-    asm.ldr_d_reg_lsl3(1, 0, 7)  # L[i,i]
+    asm.ldr_d_reg_lsl3(1, 6, 4)  # L[i,i]
     asm.fdiv_d(0, 0, 1)
     asm.str_d_reg_lsl3(0, 2, 4)
+    asm.add(6, 6, 11)
     asm.add_imm(4, 4, 1)
     asm.b("_cs_fwd_i")
 
-    # Backward substitution: L^T * x = y
+    # Backward substitution: L^T * x = y (x6 already points to L + n*n*8!)
     asm.label("_cs_bwd_start")
     asm.mov(4, 3)  # i = n
     asm.label("_cs_bwd_i")
     asm.cbz(4, "_cs_done")
     asm.sub_imm(4, 4, 1)
+    asm.sub(6, 6, 11)  # L_row_i
     asm.ldr_d_reg_lsl3(0, 2, 4)  # d0 = y[i]
     asm.add_imm(5, 4, 1)  # k = i + 1
-    asm.label("_cs_bwd_k")
     asm.cmp(5, 3)
     asm.b_cond("hs", "_cs_bwd_div")
-    asm.mul(6, 5, 3)
-    asm.add(7, 6, 4)  # k*n + i -> L[k,i] = L^T[i,k]
-    asm.ldr_d_reg_lsl3(1, 0, 7)
-    asm.ldr_d_reg_lsl3(2, 2, 5)
+    asm.add(7, 6, 11)  # L_row_k = L_row_{i+1}
+    asm.label("_cs_bwd_k")
+    asm.ldr_d_reg_lsl3(1, 7, 4)  # L[k,i] = L^T[i,k]
+    asm.ldr_d_reg_lsl3(2, 2, 5)  # x[k]
     asm.fmsub_d(0, 1, 2, 0)
+    asm.add(7, 7, 11)
     asm.add_imm(5, 5, 1)
-    asm.b("_cs_bwd_k")
+    asm.cmp(5, 3)
+    asm.b_cond("lo", "_cs_bwd_k")
     asm.label("_cs_bwd_div")
-    asm.mul(6, 4, 3)
-    asm.add(7, 6, 4)
-    asm.ldr_d_reg_lsl3(1, 0, 7)  # L[i,i]
+    asm.ldr_d_reg_lsl3(1, 6, 4)  # L[i,i]
     asm.fdiv_d(0, 0, 1)
     asm.str_d_reg_lsl3(0, 2, 4)
     asm.b("_cs_bwd_i")
@@ -580,7 +586,7 @@ def emit_chol_inv_lower(asm: Arm64Asm) -> None:
     asm.label("_chol_inv_lower")
     # Zero Linv first
     asm.mul(9, 2, 2)
-    asm.eor_v16b(3, 3, 3)
+    asm.movi_2d_zero(3)
     asm.movz(10, 0)
     asm.label("_cinv_zero")
     asm.cmp(10, 9)
@@ -608,7 +614,7 @@ def emit_chol_inv_lower(asm: Arm64Asm) -> None:
     asm.label("_cinv_i")
     asm.cmp(3, 2)
     asm.b_cond("hs", "_cinv_j_next")
-    asm.eor_v16b(0, 0, 0)  # sum = 0
+    asm.movi_2d_zero(0)  # sum = 0
     asm.mul(6, 3, 2)  # i*n
     asm.mov(5, 4)  # k = j
     asm.label("_cinv_k")
@@ -652,7 +658,7 @@ def emit_lu_inv_general(asm: Arm64Asm) -> None:
 
     asm.label("_lu_inv_general")
     # Initialize Ainv = I_n
-    asm.eor_v16b(3, 3, 3)
+    asm.movi_2d_zero(3)
     asm.ldr_d_lit(4, "_lu_one")
     asm.movz(3, 0)  # i
     asm.label("_lu_init_i")
@@ -831,30 +837,26 @@ def emit_jacobi_sym_eig(asm: Arm64Asm) -> None:
     asm.mov(20, 1)  # x20 = U
     asm.mov(21, 2)  # x21 = eig
     asm.mov(22, 3)  # x22 = K
+    asm.lsl_imm(24, 22, 3)  # x24 = row_bytes = K * 8
 
     # Initialize U = I_K
-    asm.eor_v16b(3, 3, 3)
-    asm.ldr_d_lit(4, "_jac_one")
+    asm.movi_2d_zero(3)
+    asm.fmov_d_imm(4, 0x70)  # 1.0
+    asm.mov(6, 20)  # U_row
     asm.movz(4, 0)
     asm.label("_jac_init_i")
     asm.cmp(4, 22)
     asm.b_cond("hs", "_jac_sweeps")
-    asm.mul(6, 4, 22)
     asm.movz(5, 0)
     asm.label("_jac_init_j")
     asm.cmp(5, 22)
     asm.b_cond("hs", "_jac_init_inext")
-    asm.add(7, 6, 5)
-    asm.cmp(4, 5)
-    asm.b_cond("eq", "_jac_init_1")
-    asm.str_d_reg_lsl3(3, 20, 7)
-    asm.b("_jac_init_jnext")
-    asm.label("_jac_init_1")
-    asm.str_d_reg_lsl3(4, 20, 7)
-    asm.label("_jac_init_jnext")
+    asm.str_d_reg_lsl3(3, 6, 5)
     asm.add_imm(5, 5, 1)
     asm.b("_jac_init_j")
     asm.label("_jac_init_inext")
+    asm.str_d_reg_lsl3(4, 6, 4)
+    asm.add(6, 6, 24)
     asm.add_imm(4, 4, 1)
     asm.b("_jac_init_i")
 
@@ -866,23 +868,23 @@ def emit_jacobi_sym_eig(asm: Arm64Asm) -> None:
     asm.b_cond("hs", "_jac_fail")
 
     # Compute max_off = max_{p < q} |M[p, q]| using NaN-propagating fmax_d!
-    asm.eor_v16b(0, 0, 0)  # d0 = max_off = 0.0
+    asm.movi_2d_zero(0)  # d0 = max_off = 0.0
+    asm.mov(6, 19)  # M_row_p
     asm.movz(4, 0)  # p
     asm.label("_jac_max_p")
     asm.cmp(4, 22)
     asm.b_cond("hs", "_jac_max_done")
-    asm.mul(6, 4, 22)
     asm.add_imm(5, 4, 1)  # q = p + 1
     asm.label("_jac_max_q")
     asm.cmp(5, 22)
     asm.b_cond("hs", "_jac_max_pnext")
-    asm.add(7, 6, 5)
-    asm.ldr_d_reg_lsl3(1, 19, 7)
+    asm.ldr_d_reg_lsl3(1, 6, 5)
     asm.fabs_d(1, 1)
     asm.fmax_d(0, 0, 1)  # NaN-propagating!
     asm.add_imm(5, 5, 1)
     asm.b("_jac_max_q")
     asm.label("_jac_max_pnext")
+    asm.add(6, 6, 24)
     asm.add_imm(4, 4, 1)
     asm.b("_jac_max_p")
 
@@ -896,47 +898,43 @@ def emit_jacobi_sym_eig(asm: Arm64Asm) -> None:
     asm.b_cond("mi", "_jac_converged")
 
     # Cyclic rotations over all pairs (p, q), 0 <= p < q < K
+    asm.mov(6, 19)  # x6 = M_row_p pointer
     asm.movz(4, 0)  # p
     asm.label("_jac_rot_p")
     asm.cmp(4, 22)
     asm.b_cond("hs", "_jac_sweep_next")
+    asm.add(7, 6, 24)  # x7 = M_row_q pointer (starts at p+1)
     asm.add_imm(5, 4, 1)  # q = p + 1
     asm.label("_jac_rot_q")
     asm.cmp(5, 22)
     asm.b_cond("hs", "_jac_rot_pnext")
 
-    # Load M[p,p], M[q,q], M[p,q]
-    asm.mul(6, 4, 22)  # p*K
-    asm.mul(7, 5, 22)  # q*K
-    asm.add(8, 6, 5)
-    asm.ldr_d_reg_lsl3(0, 19, 8)  # d0 = apq = M[p,q]
+    # Load M[p,q]
+    asm.ldr_d_reg_lsl3(0, 6, 5)  # d0 = apq = M[p,q]
     asm.fabs_d(1, 0)
     asm.ldr_d_lit(2, "_jac_rot_eps")
     asm.fcmp_d(1, 2)
     asm.b_cond("mi", "_jac_rot_qnext")  # skip tiny |apq| < 1e-30 (ordered!)
 
-    asm.add(9, 6, 4)
-    asm.ldr_d_reg_lsl3(1, 19, 9)  # d1 = app = M[p,p]
-    asm.add(10, 7, 5)
-    asm.ldr_d_reg_lsl3(2, 19, 10)  # d2 = aqq = M[q,q]
+    asm.ldr_d_reg_lsl3(1, 6, 4)  # d1 = app = M[p,p]
+    asm.ldr_d_reg_lsl3(2, 7, 5)  # d2 = aqq = M[q,q]
 
     # tau = 0.5 * (aqq - app) / apq
     asm.fsub_d(3, 2, 1)
-    asm.ldr_d_lit(4, "_jac_half")
+    asm.fmov_d_imm(4, 0x60)  # 0.5
     asm.fmul_d(3, 3, 4)
     asm.fdiv_d(3, 3, 0)  # d3 = tau
 
-    # t = (tau >= 0 ? 1 : -1) / (|tau| + sqrt(1 + tau^2))
-    asm.ldr_d_lit(4, "_jac_one")
+    # Branchless t = (tau >= 0 ? 1 : -1) / (|tau| + sqrt(1 + tau^2))
+    asm.fmov_d_imm(4, 0x70)  # 1.0
     asm.fmadd_d(5, 3, 3, 4)  # 1 + tau^2
     asm.fsqrt_d(5, 5)
     asm.fabs_d(6, 3)
     asm.fadd_d(5, 5, 6)  # |tau| + sqrt(1 + tau^2)
     asm.fdiv_d(5, 4, 5)  # d5 = |t|
+    asm.fneg_d(6, 5)  # d6 = -|t|
     asm.fcmp_d_zero(3)
-    asm.b_cond("ge", "_jac_t_pos")
-    asm.fneg_d(5, 5)
-    asm.label("_jac_t_pos")  # d5 = t
+    asm.fcsel_d(5, 5, 6, "ge")  # d5 = t (branchless!)
 
     # c = 1 / sqrt(1 + t^2), s = t * c
     asm.fmadd_d(6, 5, 5, 4)  # 1 + t^2
@@ -947,14 +945,14 @@ def emit_jacobi_sym_eig(asm: Arm64Asm) -> None:
     # Update diagonal: app' = app - t*apq, aqq' = aqq + t*apq, apq' = aqp' = 0
     asm.fmsub_d(1, 5, 0, 1)  # app - t*apq
     asm.fmadd_d(2, 5, 0, 2)  # aqq + t*apq
-    asm.str_d_reg_lsl3(1, 19, 9)
-    asm.str_d_reg_lsl3(2, 19, 10)
-    asm.eor_v16b(16, 16, 16)
-    asm.str_d_reg_lsl3(16, 19, 8)
-    asm.add(11, 7, 4)  # q*K + p
-    asm.str_d_reg_lsl3(16, 19, 11)
+    asm.str_d_reg_lsl3(1, 6, 4)
+    asm.str_d_reg_lsl3(2, 7, 5)
+    asm.movi_2d_zero(16)
+    asm.str_d_reg_lsl3(16, 6, 5)
+    asm.str_d_reg_lsl3(16, 7, 4)
 
-    # Update off-diagonal rows/cols r != p, q
+    # Update off-diagonal rows/cols r != p, q (pointer-stepped, zero mul!)
+    asm.mov(13, 19)  # M_row_r
     asm.movz(12, 0)  # r = 0
     asm.label("_jac_upd_m")
     asm.cmp(12, 22)
@@ -964,53 +962,45 @@ def emit_jacobi_sym_eig(asm: Arm64Asm) -> None:
     asm.cmp(12, 5)
     asm.b_cond("eq", "_jac_upd_m_next")
 
-    asm.mul(13, 12, 22)  # r*K
-    asm.add(14, 13, 4)  # (r, p)
-    asm.add(15, 13, 5)  # (r, q)
-    asm.ldr_d_reg_lsl3(16, 19, 14)  # arp
-    asm.ldr_d_reg_lsl3(17, 19, 15)  # arq
-    # new_rp = c*arp - s*arq
+    asm.ldr_d_reg_lsl3(16, 13, 4)  # arp = M[r, p]
+    asm.ldr_d_reg_lsl3(17, 13, 5)  # arq = M[r, q]
     asm.fmul_d(18, 6, 16)
-    asm.fmsub_d(18, 7, 17, 18)
-    # new_rq = s*arp + c*arq
+    asm.fmsub_d(18, 7, 17, 18)  # new_rp = c*arp - s*arq
     asm.fmul_d(19, 7, 16)
-    asm.fmadd_d(19, 6, 17, 19)
-    asm.str_d_reg_lsl3(18, 19, 14)
-    asm.str_d_reg_lsl3(19, 19, 15)
-    # Mirror symmetric entries (p, r) and (q, r)
-    asm.add(14, 6, 12)
-    asm.add(15, 7, 12)
-    asm.str_d_reg_lsl3(18, 19, 14)
-    asm.str_d_reg_lsl3(19, 19, 15)
+    asm.fmadd_d(19, 6, 17, 19)  # new_rq = s*arp + c*arq
+    asm.str_d_reg_lsl3(18, 13, 4)
+    asm.str_d_reg_lsl3(19, 13, 5)
+    asm.str_d_reg_lsl3(18, 6, 12)  # M[p, r]
+    asm.str_d_reg_lsl3(19, 7, 12)  # M[q, r]
 
     asm.label("_jac_upd_m_next")
+    asm.add(13, 13, 24)
     asm.add_imm(12, 12, 1)
     asm.b("_jac_upd_m")
 
-    # Update eigenvector matrix U: cols p and q
+    # Update eigenvector matrix U: cols p and q (pointer-stepped, zero mul!)
     asm.label("_jac_upd_u_start")
-    asm.movz(12, 0)
+    asm.mov(13, 20)  # U_row_r
+    asm.mov(12, 22)  # countdown K
     asm.label("_jac_upd_u")
-    asm.cmp(12, 22)
-    asm.b_cond("hs", "_jac_rot_qnext")
-    asm.mul(13, 12, 22)
-    asm.add(14, 13, 4)
-    asm.add(15, 13, 5)
-    asm.ldr_d_reg_lsl3(16, 20, 14)  # U[r,p]
-    asm.ldr_d_reg_lsl3(17, 20, 15)  # U[r,q]
+    asm.ldr_d_reg_lsl3(16, 13, 4)  # U[r,p]
+    asm.ldr_d_reg_lsl3(17, 13, 5)  # U[r,q]
     asm.fmul_d(18, 6, 16)
     asm.fmsub_d(18, 7, 17, 18)
     asm.fmul_d(19, 7, 16)
     asm.fmadd_d(19, 6, 17, 19)
-    asm.str_d_reg_lsl3(18, 20, 14)
-    asm.str_d_reg_lsl3(19, 20, 15)
-    asm.add_imm(12, 12, 1)
-    asm.b("_jac_upd_u")
+    asm.str_d_reg_lsl3(18, 13, 4)
+    asm.str_d_reg_lsl3(19, 13, 5)
+    asm.add(13, 13, 24)
+    asm.subs_imm(12, 12, 1)
+    asm.b_cond("ne", "_jac_upd_u")
 
     asm.label("_jac_rot_qnext")
+    asm.add(7, 7, 24)
     asm.add_imm(5, 5, 1)
     asm.b("_jac_rot_q")
     asm.label("_jac_rot_pnext")
+    asm.add(6, 6, 24)
     asm.add_imm(4, 4, 1)
     asm.b("_jac_rot_p")
 
@@ -1097,10 +1087,8 @@ def emit_jacobi_sym_eig(asm: Arm64Asm) -> None:
 # Deterministic xoshiro256** + Marsaglia Polar Gaussian RNG (Zero sin/cos!)
 # ---------------------------------------------------------------------------
 def emit_rng_subroutines(asm: Arm64Asm) -> None:
-    """Emit `_rng_seed(x0=state_ptr, x1=seed)` and `_randn_pair(x0=state_ptr) -> (d0, d1)`."""
-    asm.add_f64_const("_rng_scale53", 1.0 / float(1 << 53))
-    asm.add_f64_const("_rng_two", 2.0)
-    asm.add_f64_const("_rng_one", 1.0)
+    """Emit `_rng_seed(x0=state_ptr, x1=seed)` and `_fill_randn_buf(x0=state_ptr, x1=dst, x2=count)`."""
+    asm.add_f64_const("_rng_scale52", 1.0 / float(1 << 52))
     asm.add_f64_const("_rng_neg2", -2.0)
 
     # _rng_seed: SplitMix64 x4 -> xoshiro256** state[0..3]
@@ -1127,7 +1115,7 @@ def emit_rng_subroutines(asm: Arm64Asm) -> None:
     asm.ret()
 
     # _fill_randn_buf(x0=state_ptr, x1=dst_ptr, x2=count): fill count N(0,1) FP64 via
-    # inlined xoshiro256** + Marsaglia Polar with s0..s3 kept hot in callee-saved regs!
+    # overlapped 2x xoshiro256** + fccmp Marsaglia Polar with s0..s3 kept hot in x19..x22!
     asm.label("_fill_randn_buf")
     asm.stp_pre(FP, LR, SP, -16)
     asm.stp_pre(19, 20, SP, -16)
@@ -1141,44 +1129,53 @@ def emit_rng_subroutines(asm: Arm64Asm) -> None:
     asm.mov(23, 0)  # state_ptr
     asm.mov(24, 1)  # dst_ptr
     asm.mov(25, 2)  # rem count
-    asm.ldr(19, 23, 0)  # s0
-    asm.ldr(20, 23, 8)  # s1
-    asm.ldr(21, 23, 16)  # s2
-    asm.ldr(22, 23, 24)  # s3
-    asm.ldr_d_lit(8, "_rng_scale53")
-    asm.ldr_d_lit(9, "_rng_two")
-    asm.ldr_d_lit(10, "_rng_one")
+    asm.ldp(19, 20, 23, 0)  # s0, s1
+    asm.ldp(21, 22, 23, 16)  # s2, s3
+    asm.ldr_d_lit(8, "_rng_scale52")  # 2^-52 (exact power-of-2: 2.0 * 2^-53)
+    asm.fmov_d_imm(10, 0x70)  # 1.0
     asm.ldr_d_lit(11, "_rng_neg2")
 
-    def _inline_xoshiro_to_d(dst_d: int) -> None:
-        # res = rotl(s1 * 5, 7) * 9 -> x1
-        asm.add(1, 20, 20, shift_lsl=2)
-        asm.ror_imm(1, 1, 64 - 7)
-        asm.add(1, 1, 1, shift_lsl=3)
-        asm.lsl_imm(2, 20, 17)
-        asm.eor_reg(21, 21, 19)
-        asm.eor_reg(22, 22, 20)
-        asm.eor_reg(20, 20, 21)
-        asm.eor_reg(19, 19, 22)
-        asm.eor_reg(21, 21, 2)
-        asm.ror_imm(22, 22, 64 - 45)
-        asm.lsr_imm(1, 1, 11)
-        asm.ucvtf_d_x(dst_d, 1)
-        asm.fmul_d(dst_d, dst_d, 8)
-        asm.fmsub_d(dst_d, dst_d, 9, 10)  # 1.0 - 2.0 * u
-
-    asm.label("_frb_loop")
     asm.cbz(25, "_frb_done")
 
     asm.label("_frb_retry")
-    _inline_xoshiro_to_d(16)  # v1 in d16 (untouched by _log_f64!)
-    _inline_xoshiro_to_d(17)  # v2 in d17 (untouched by _log_f64!)
+    # Overlapped xoshiro_next #1 and #2 (identical sequential state transitions!)
+    # Draw #1 output: r1 = rotl(s1 * 5, 7) * 9
+    asm.add(1, 20, 20, shift_lsl=2)
+    asm.ror_imm(1, 1, 64 - 7)
+    asm.add(1, 1, 1, shift_lsl=3)
+    # State step #1 -> (s0'=x6, s1'=x5, s2'=x3, s3'=x4)
+    asm.eor_reg(3, 21, 19)  # s2 ^ s0
+    asm.eor_reg(4, 22, 20)  # s3 ^ s1
+    asm.eor_reg(5, 20, 3)  # s1' = s1 ^ (s2 ^ s0)
+    asm.eor_reg(6, 19, 4)  # s0' = s0 ^ (s3 ^ s1)
+    asm.eor_reg(3, 3, 20, shift_lsl=17)  # s2' = (s2 ^ s0) ^ (s1 << 17)
+    asm.ror_imm(4, 4, 64 - 45)  # s3' = rotl(s3 ^ s1, 45)
+    # Draw #2 output (starts immediately once s1' is ready!)
+    asm.add(7, 5, 5, shift_lsl=2)
+    asm.ror_imm(7, 7, 64 - 7)
+    asm.add(7, 7, 7, shift_lsl=3)
+    # Convert Draw #1 -> v1 = 1.0 - (r1 >> 11) * 2^-52 in d16
+    asm.lsr_imm(1, 1, 11)
+    asm.ucvtf_d_x(16, 1)
+    asm.fmsub_d(16, 16, 8, 10)
+    # State step #2 -> (x19..x22)
+    asm.eor_reg(3, 3, 6)  # s2' ^ s0'
+    asm.eor_reg(4, 4, 5)  # s3' ^ s1'
+    asm.eor_reg(20, 5, 3)  # new s1
+    asm.eor_reg(19, 6, 4)  # new s0
+    asm.eor_reg(21, 3, 5, shift_lsl=17)  # new s2
+    asm.ror_imm(22, 4, 64 - 45)  # new s3
+    # Convert Draw #2 -> v2 = 1.0 - (r2 >> 11) * 2^-52 in d17
+    asm.lsr_imm(7, 7, 11)
+    asm.ucvtf_d_x(17, 7)
+    asm.fmsub_d(17, 17, 8, 10)
+
+    # s = v1^2 + v2^2; accept iff 0 < s < 1 via single fccmp + b.pl!
     asm.fmul_d(18, 16, 16)
-    asm.fmadd_d(18, 17, 17, 18)  # s = v1^2 + v2^2 in d18 (untouched by _log_f64!)
+    asm.fmadd_d(18, 17, 17, 18)
     asm.fcmp_d_zero(18)
-    asm.b_cond("le", "_frb_retry")
-    asm.fcmp_d(18, 10)  # d10 = 1.0
-    asm.b_cond("ge", "_frb_retry")
+    asm.fccmp_d(18, 10, 0, "gt")
+    asm.b_cond("pl", "_frb_retry")
 
     asm.fmov_d(0, 18)
     asm.bl("_log_f64")  # d0 = ln(s), preserves d8-d11 and d16-d18!
@@ -1187,18 +1184,19 @@ def emit_rng_subroutines(asm: Arm64Asm) -> None:
     asm.fsqrt_d(2, 0)  # m = sqrt(-2 ln(s) / s)
     asm.fmul_d(0, 16, 2)  # z1
     asm.fmul_d(1, 17, 2)  # z2
+    asm.cmp_imm(25, 2)
+    asm.b_cond("lo", "_frb_last1")
+    asm.stp_d_post(0, 1, 24, 16)
+    asm.subs_imm(25, 25, 2)
+    asm.b_cond("ne", "_frb_retry")
+    asm.b("_frb_done")
+
+    asm.label("_frb_last1")
     asm.str_d_post(0, 24, 8)
-    asm.sub_imm(25, 25, 1)
-    asm.cbz(25, "_frb_done")
-    asm.str_d_post(1, 24, 8)
-    asm.sub_imm(25, 25, 1)
-    asm.b("_frb_loop")
 
     asm.label("_frb_done")
-    asm.str(19, 23, 0)
-    asm.str(20, 23, 8)
-    asm.str(21, 23, 16)
-    asm.str(22, 23, 24)
+    asm.stp(19, 20, 23, 0)
+    asm.stp(21, 22, 23, 16)
     asm.ldp_d(8, 9, SP, 0)
     asm.ldp_d(10, 11, SP, 16)
     asm.add_imm(SP, SP, 32)
@@ -1246,39 +1244,41 @@ def emit_ols_unit_root(asm: Arm64Asm) -> None:
     asm.mov(25, 6)  # small_buf
 
     # 1. Build symmetric G = X^T X (m x m at small_buf + OFF_G22) and rhs = X^T y (OFF_RHS)
+    # _dot_neon preserves x3..x18! Hoist OFF_RHS(x12), col_i(x13), col_j(x14), row_i(x15), row_j(x16).
+    _add_offset(asm, 12, 25, OFF_RHS)
+    asm.mov(13, 19)  # col_i = X_base
+    asm.movz(15, 0)  # i * m
     asm.movz(26, 0)  # i = 0..m-1
     asm.label("_ols_gi")
     asm.cmp(26, 23)
     asm.b_cond("hs", "_ols_chol")
-    # col_i = X_base + i * col_stride
-    asm.mul(9, 26, 22)
-    asm.add(0, 19, 9)
+    asm.mov(0, 13)
     asm.mov(1, 20)
     asm.mov(2, 21)
     asm.bl("_dot_neon")  # d0 = X_i . y
-    _add_offset(asm, 9, 25, OFF_RHS)
-    asm.str_d_reg_lsl3(0, 9, 26)
+    asm.str_d_reg_lsl3(0, 12, 26)
 
+    asm.mov(14, 13)  # col_j = col_i
+    asm.mov(16, 15)  # j * m = i * m
     asm.mov(27, 26)  # j = i..m-1
     asm.label("_ols_gj")
     asm.cmp(27, 23)
     asm.b_cond("hs", "_ols_gi_next")
-    asm.mul(9, 26, 22)
-    asm.add(0, 19, 9)
-    asm.mul(10, 27, 22)
-    asm.add(1, 19, 10)
+    asm.mov(0, 13)
+    asm.mov(1, 14)
     asm.mov(2, 21)
     asm.bl("_dot_neon")
-    # Store G[i,j] and G[j,i]
-    asm.mul(9, 26, 23)
-    asm.add(9, 9, 27)
+    asm.add(9, 15, 27)
     asm.str_d_reg_lsl3(0, 25, 9)  # OFF_G22 == 0
-    asm.mul(10, 27, 23)
-    asm.add(10, 10, 26)
+    asm.add(10, 16, 26)
     asm.str_d_reg_lsl3(0, 25, 10)
+    asm.add(14, 14, 22)
+    asm.add(16, 16, 23)
     asm.add_imm(27, 27, 1)
     asm.b("_ols_gj")
     asm.label("_ols_gi_next")
+    asm.add(13, 13, 22)
+    asm.add(15, 15, 23)
     asm.add_imm(26, 26, 1)
     asm.b("_ols_gi")
 
@@ -1304,17 +1304,18 @@ def emit_ols_unit_root(asm: Arm64Asm) -> None:
     asm.bl("_copy_f64_neon")
 
     asm.movz(26, 0)
+    _add_offset(asm, 12, 25, OFF_SOL)
+    asm.mov(13, 19)  # X_j
     asm.label("_ols_res_loop")
     asm.cmp(26, 23)
     asm.b_cond("hs", "_ols_rss")
-    _add_offset(asm, 9, 25, OFF_SOL)
-    asm.ldr_d_reg_lsl3(0, 9, 26)
+    asm.ldr_d_reg_lsl3(0, 12, 26)
     asm.fneg_d(0, 0)  # -beta[j]
     asm.mov(0, 24)  # res
-    asm.mul(10, 26, 22)
-    asm.add(1, 19, 10)  # X_j
+    asm.mov(1, 13)  # X_j
     asm.mov(2, 21)
     asm.bl("_axpy_neon")
+    asm.add(13, 13, 22)
     asm.add_imm(26, 26, 1)
     asm.b("_ols_res_loop")
 
@@ -1332,7 +1333,7 @@ def emit_ols_unit_root(asm: Arm64Asm) -> None:
 
     # 6. Compute (X^T X)^{-1}[0, 0] by solving L L^T v = e_0 (put e_0 in OFF_RHS)
     _add_offset(asm, 9, 25, OFF_RHS)
-    asm.eor_v16b(2, 2, 2)
+    asm.movi_2d_zero(2)
     asm.movz(10, 0)
     asm.label("_ols_e0_loop")
     asm.cmp(10, 23)
@@ -1426,6 +1427,8 @@ def emit_johansen_core(asm: Arm64Asm) -> None:
     asm.stp_pre(23, 24, SP, -16)
     asm.stp_pre(25, 26, SP, -16)
     asm.stp_pre(27, 28, SP, -16)
+    asm.sub_imm(SP, SP, 16)
+    asm.stp_d(8, 9, SP, 0)
 
     asm.mov(19, 0)  # x19 = ctx_ptr
     asm.ldr(20, 19, 16)  # x20 = K
@@ -1441,9 +1444,14 @@ def emit_johansen_core(asm: Arm64Asm) -> None:
     asm.add(25, 25, 10)  # x25 = M2
 
     # 1. Populate column-major Z0[t, c] = Y[t+p, c] - Y[t+p-1, c] and Z1[t, c] = Y[t+p-1, c]
+    # Pointer-stepped by row_bytes = K * 8 (zero inner-loop mul!)
     asm.ldr(26, 19, 0)  # Y_ptr
     asm.ldr(27, 19, 64)  # Z0_ptr
     asm.ldr(28, 19, 72)  # Z1_ptr
+    asm.lsl_imm(12, 20, 3)  # x12 = row_bytes = K * 8
+    asm.sub_imm(13, 22, 1)
+    asm.mul(13, 13, 12)  # x13 = (p - 1) * K * 8
+    asm.add(13, 26, 13)  # x13 = &Y[(p - 1) * K + 0]
 
     asm.movz(4, 0)  # c = 0..K-1
     asm.label("_j_build_c")
@@ -1452,22 +1460,19 @@ def emit_johansen_core(asm: Arm64Asm) -> None:
     asm.mul(6, 4, 23)
     asm.add(7, 27, 6)  # Z0_col
     asm.add(8, 28, 6)  # Z1_col
-    asm.movz(5, 0)  # t = 0..T_eff-1
+    asm.add(9, 13, 4, shift_lsl=3)  # src_lag = &Y[(p-1)*K + c]
+    asm.add(10, 9, 12)  # src_cur = &Y[p*K + c]
+    asm.mov(5, 21)  # countdown T_eff
     asm.label("_j_build_t")
-    asm.cmp(5, 21)
-    asm.b_cond("hs", "_j_build_cnext")
-    asm.add(9, 5, 22)  # row_cur = t + p
-    asm.mul(10, 9, 20)
-    asm.add(10, 10, 4)
-    asm.ldr_d_reg_lsl3(0, 26, 10)  # Y[t+p, c]
-    asm.sub(11, 10, 20)  # (t+p-1)*K + c
-    asm.ldr_d_reg_lsl3(1, 26, 11)  # Y[t+p-1, c]
+    asm.ldr_d(0, 10, 0)  # Y[t+p, c]
+    asm.ldr_d(1, 9, 0)  # Y[t+p-1, c]
     asm.fsub_d(2, 0, 1)  # dY[t+p, c]
-    asm.str_d_reg_lsl3(2, 7, 5)
-    asm.str_d_reg_lsl3(1, 8, 5)
-    asm.add_imm(5, 5, 1)
-    asm.b("_j_build_t")
-    asm.label("_j_build_cnext")
+    asm.str_d_post(2, 7, 8)
+    asm.str_d_post(1, 8, 8)
+    asm.add(10, 10, 12)
+    asm.add(9, 9, 12)
+    asm.subs_imm(5, 5, 1)
+    asm.b_cond("ne", "_j_build_t")
     asm.add_imm(4, 4, 1)
     asm.b("_j_build_c")
 
@@ -1481,29 +1486,29 @@ def emit_johansen_core(asm: Arm64Asm) -> None:
     asm.label("_j_z2_lag")
     asm.cmp(4, 28)
     asm.b_cond("hi", "_j_z2_const")
+    # base_lag = &Y[(p - j - 1) * K + 0]
+    asm.sub(13, 22, 4)
+    asm.sub_imm(13, 13, 1)
+    asm.mul(13, 13, 12)
+    asm.add(13, 26, 13)
     asm.movz(6, 0)  # c = 0..K-1
     asm.label("_j_z2_c")
     asm.cmp(6, 20)
     asm.b_cond("hs", "_j_z2_lagnext")
     asm.mul(7, 3, 23)
     asm.add(8, 27, 7)  # dst col ptr
-    asm.movz(5, 0)  # t = 0..T_eff-1
+    asm.add(9, 13, 6, shift_lsl=3)  # src_lag
+    asm.add(10, 9, 12)  # src_cur
+    asm.mov(5, 21)  # countdown T_eff
     asm.label("_j_z2_t")
-    asm.cmp(5, 21)
-    asm.b_cond("hs", "_j_z2_cnext")
-    # Y[t + p - j, c] - Y[t + p - j - 1, c]
-    asm.add(9, 5, 22)
-    asm.sub(9, 9, 4)  # t + p - j
-    asm.mul(10, 9, 20)
-    asm.add(10, 10, 6)
-    asm.ldr_d_reg_lsl3(0, 26, 10)
-    asm.sub(11, 10, 20)
-    asm.ldr_d_reg_lsl3(1, 26, 11)
+    asm.ldr_d(0, 10, 0)
+    asm.ldr_d(1, 9, 0)
     asm.fsub_d(2, 0, 1)
-    asm.str_d_reg_lsl3(2, 8, 5)
-    asm.add_imm(5, 5, 1)
-    asm.b("_j_z2_t")
-    asm.label("_j_z2_cnext")
+    asm.str_d_post(2, 8, 8)
+    asm.add(10, 10, 12)
+    asm.add(9, 9, 12)
+    asm.subs_imm(5, 5, 1)
+    asm.b_cond("ne", "_j_z2_t")
     asm.add_imm(3, 3, 1)
     asm.add_imm(6, 6, 1)
     asm.b("_j_z2_c")
@@ -1516,41 +1521,54 @@ def emit_johansen_core(asm: Arm64Asm) -> None:
     asm.cbz(10, "_j_fw_proj")
     asm.mul(7, 3, 23)
     asm.add(8, 27, 7)
-    asm.ldr_d_lit(0, "_joh_one")
-    asm.movz(5, 0)
+    asm.fmov_d_imm(0, 0x70)  # 1.0
+    asm.dup_2d_elem0(0, 0)
+    asm.mov(5, 21)
+    asm.subs_imm(5, 5, 4)
+    asm.b_cond("lo", "_j_z2_1tail_fix")
+    asm.label("_j_z2_1vec")
+    asm.stp_q_post(0, 0, 8, 32)
+    asm.subs_imm(5, 5, 4)
+    asm.b_cond("hs", "_j_z2_1vec")
+    asm.label("_j_z2_1tail_fix")
+    asm.add_imm(5, 5, 4)
+    asm.cbz(5, "_j_fw_proj")
     asm.label("_j_z2_1loop")
-    asm.cmp(5, 21)
-    asm.b_cond("hs", "_j_fw_proj")
-    asm.str_d_reg_lsl3(0, 8, 5)
-    asm.add_imm(5, 5, 1)
-    asm.b("_j_z2_1loop")
+    asm.str_d_post(0, 8, 8)
+    asm.subs_imm(5, 5, 1)
+    asm.b_cond("ne", "_j_z2_1loop")
 
     # 3. Frisch-Waugh projection of Z0 -> R0 and Z1 -> R1 onto Z2 (using NEON!)
+    # Note: x22 (lags) is dead from here onward and reused as callee-saved scratch!
     asm.label("_j_fw_proj")
-    # 3a. G22 = Z2^T Z2 (M2 x M2 at small_ptr + OFF_G22)
+    # 3a. G22 = Z2^T Z2 (M2 x M2 at small_ptr + OFF_G22); _dot_neon preserves x3..x18!
+    asm.mov(13, 27)  # Z2_i
+    asm.movz(15, 0)  # i * M2
     asm.movz(26, 0)  # i
     asm.label("_j_g22_i")
     asm.cmp(26, 25)
     asm.b_cond("hs", "_j_g22_chol")
+    asm.mov(14, 13)  # Z2_j = Z2_i
+    asm.mov(16, 15)  # j * M2 = i * M2
     asm.mov(28, 26)  # j = i..M2-1
     asm.label("_j_g22_j")
     asm.cmp(28, 25)
     asm.b_cond("hs", "_j_g22_inext")
-    asm.mul(9, 26, 23)
-    asm.add(0, 27, 9)
-    asm.mul(10, 28, 23)
-    asm.add(1, 27, 10)
+    asm.mov(0, 13)
+    asm.mov(1, 14)
     asm.mov(2, 21)
     asm.bl("_dot_neon")
-    asm.mul(9, 26, 25)
-    asm.add(9, 9, 28)
+    asm.add(9, 15, 28)
     asm.str_d_reg_lsl3(0, 24, 9)
-    asm.mul(10, 28, 25)
-    asm.add(10, 10, 26)
+    asm.add(10, 16, 26)
     asm.str_d_reg_lsl3(0, 24, 10)
+    asm.add(14, 14, 23)
+    asm.add(16, 16, 25)
     asm.add_imm(28, 28, 1)
     asm.b("_j_g22_j")
     asm.label("_j_g22_inext")
+    asm.add(13, 13, 23)
+    asm.add(15, 15, 25)
     asm.add_imm(26, 26, 1)
     asm.b("_j_g22_i")
 
@@ -1562,37 +1580,37 @@ def emit_johansen_core(asm: Arm64Asm) -> None:
     asm.bl("_chol_decomp")
     asm.cbnz(0, "_j_err_sing")
 
-    # 3c. Project each column c of Z0 -> R0 and Z1 -> R1
-    # Helper inline pattern: loop pass=0 (Z0->R0) and pass=1 (Z1->R1)
+    # 3c. Project each column c of Z0 -> R0 and Z1 -> R1 (hoisted pointers, zero inner mul!)
     asm.movz(26, 0)  # c = 0..K-1
     asm.label("_j_proj_c")
     asm.cmp(26, 20)
     asm.b_cond("hs", "_j_moments")
 
     for tag, z_off, r_off in (("z0", 64, 88), ("z1", 72, 96)):
-        # Copy Z_col -> R_col
+        # Copy Z_col -> R_col; keep Z_col in x13 (preserved by _dot_neon) & R_col in x22 (callee-saved)
         asm.ldr(9, 19, z_off)
         asm.ldr(10, 19, r_off)
         asm.mul(11, 26, 23)
-        asm.add(0, 10, 11)  # R_col
-        asm.add(1, 9, 11)  # Z_col
+        asm.add(22, 10, 11)  # x22 = R_col
+        asm.add(13, 9, 11)  # x13 = Z_col
+        asm.mov(0, 22)
+        asm.mov(1, 13)
         asm.mov(2, 21)
         asm.bl("_copy_f64_neon")
 
         # rhs[j] = dot(Z2_j, Z_col)
+        _add_offset(asm, 12, 24, OFF_RHS)
+        asm.mov(14, 27)  # Z2_j
         asm.movz(28, 0)
         asm.label(f"_j_p_{tag}_rhs")
         asm.cmp(28, 25)
         asm.b_cond("hs", f"_j_p_{tag}_solve")
-        asm.mul(9, 28, 23)
-        asm.add(0, 27, 9)  # Z2_j
-        asm.ldr(10, 19, z_off)
-        asm.mul(11, 26, 23)
-        asm.add(1, 10, 11)  # Z_col
+        asm.mov(0, 14)
+        asm.mov(1, 13)
         asm.mov(2, 21)
         asm.bl("_dot_neon")
-        _add_offset(asm, 9, 24, OFF_RHS)
-        asm.str_d_reg_lsl3(0, 9, 28)
+        asm.str_d_reg_lsl3(0, 12, 28)
+        asm.add(14, 14, 23)
         asm.add_imm(28, 28, 1)
         asm.b(f"_j_p_{tag}_rhs")
 
@@ -1603,21 +1621,20 @@ def emit_johansen_core(asm: Arm64Asm) -> None:
         asm.mov(3, 25)
         asm.bl("_chol_solve_vec")
 
-        # R_col -= sum_j sol[j] * Z2_j
+        # R_col -= sum_j sol[j] * Z2_j (_axpy_neon preserves x3..x18!)
+        _add_offset(asm, 12, 24, OFF_SOL)
+        asm.mov(14, 27)  # Z2_j
         asm.movz(28, 0)
         asm.label(f"_j_p_{tag}_sub")
         asm.cmp(28, 25)
         asm.b_cond("hs", f"_j_p_{tag}_done")
-        _add_offset(asm, 9, 24, OFF_SOL)
-        asm.ldr_d_reg_lsl3(0, 9, 28)
+        asm.ldr_d_reg_lsl3(0, 12, 28)
         asm.fneg_d(0, 0)
-        asm.ldr(10, 19, r_off)
-        asm.mul(11, 26, 23)
-        asm.add(0, 10, 11)
-        asm.mul(9, 28, 23)
-        asm.add(1, 27, 9)
+        asm.mov(0, 22)
+        asm.mov(1, 14)
         asm.mov(2, 21)
         asm.bl("_axpy_neon")
+        asm.add(14, 14, 23)
         asm.add_imm(28, 28, 1)
         asm.b(f"_j_p_{tag}_sub")
         asm.label(f"_j_p_{tag}_done")
@@ -1648,99 +1665,87 @@ def emit_johansen_core(asm: Arm64Asm) -> None:
     asm.b("_j_noz2_c")
 
     # 4. Moment matrices S00 = R0'R0/T_eff, S01 = R0'R1/T_eff, S11 = R1'R1/T_eff (NEON dot!)
+    # Zero stack spills: inv_Teff in d8, j in x22, hoisted R0_i/R1_i/R0_j/R1_j pointers!
     asm.label("_j_moments")
     asm.ldr(27, 19, 88)  # R0_ptr
     asm.ldr(28, 19, 96)  # R1_ptr
+    asm.scvtf_d_x(8, 21)
+    asm.fmov_d_imm(1, 0x70)  # 1.0
+    asm.fdiv_d(8, 1, 8)  # d8 = inv_Teff (callee-saved, preserved by _dot_neon!)
 
-    # Save inv_Teff = 1.0 / T_eff on stack
-    asm.sub_imm(SP, SP, 16)
-    asm.scvtf_d_x(0, 21)
-    asm.ldr_d_lit(1, "_joh_one")
-    asm.fdiv_d(0, 1, 0)
-    asm.str_d(0, SP, 0)  # [SP] = inv_Teff
-
+    asm.mov(14, 27)  # x14 = R0_i
+    asm.mov(15, 28)  # x15 = R1_i
+    asm.movz(3, 0)  # x3 = i * K
     asm.movz(26, 0)  # i = 0..K-1
     asm.label("_j_mom_i")
     asm.cmp(26, 20)
     asm.b_cond("hs", "_j_whiten")
 
-    # S01[i, j] for ALL j = 0..K-1 (loop index j stored at [SP+8])
-    asm.movz(3, 0)
-    asm.str(3, SP, 8)
+    # S01[i, j] for ALL j = 0..K-1 (x22 = j, x16 = R1_j, x12 = OFF_S01)
+    _add_offset(asm, 12, 24, OFF_S01)
+    asm.mov(16, 28)  # R1_j = R1_ptr
+    asm.movz(22, 0)
     asm.label("_j_s01_j")
-    asm.ldr(3, SP, 8)
-    asm.cmp(3, 20)
+    asm.cmp(22, 20)
     asm.b_cond("hs", "_j_s00_start")
-    asm.mul(9, 26, 23)
-    asm.add(0, 27, 9)  # R0_i
-    asm.mul(10, 3, 23)
-    asm.add(1, 28, 10)  # R1_j
+    asm.mov(0, 14)  # R0_i
+    asm.mov(1, 16)  # R1_j
     asm.mov(2, 21)
     asm.bl("_dot_neon")
-    asm.ldr_d(1, SP, 0)
-    asm.fmul_d(0, 0, 1)
-    asm.ldr(3, SP, 8)
-    asm.mul(9, 26, 20)
-    asm.add(9, 9, 3)
-    _add_offset(asm, 10, 24, OFF_S01)
-    asm.str_d_reg_lsl3(0, 10, 9)
-    asm.add_imm(3, 3, 1)
-    asm.str(3, SP, 8)
+    asm.fmul_d(0, 0, 8)
+    asm.add(9, 3, 22)
+    asm.str_d_reg_lsl3(0, 12, 9)
+    asm.add(16, 16, 23)
+    asm.add_imm(22, 22, 1)
     asm.b("_j_s01_j")
 
-    # Symmetric S00 and S11 for j = i..K-1
+    # Symmetric S00 and S11 for j = i..K-1 (x12=OFF_S00, x13=OFF_S11, x16=R0_j, x17=R1_j, x4=j*K)
     asm.label("_j_s00_start")
-    asm.str(26, SP, 8)
+    _add_offset(asm, 12, 24, OFF_S00)
+    _add_offset(asm, 13, 24, OFF_S11)
+    asm.mov(16, 14)  # R0_j = R0_i
+    asm.mov(17, 15)  # R1_j = R1_i
+    asm.mov(4, 3)  # j * K = i * K
+    asm.mov(22, 26)  # j = i
     asm.label("_j_sym_j")
-    asm.ldr(3, SP, 8)
-    asm.cmp(3, 20)
+    asm.cmp(22, 20)
     asm.b_cond("hs", "_j_mom_inext")
     # S00[i,j]
-    asm.mul(9, 26, 23)
-    asm.add(0, 27, 9)
-    asm.mul(10, 3, 23)
-    asm.add(1, 27, 10)
+    asm.mov(0, 14)
+    asm.mov(1, 16)
     asm.mov(2, 21)
     asm.bl("_dot_neon")
-    asm.ldr_d(1, SP, 0)
-    asm.fmul_d(0, 0, 1)
-    asm.ldr(3, SP, 8)
-    asm.mul(9, 26, 20)
-    asm.add(9, 9, 3)
-    asm.mul(11, 3, 20)
-    asm.add(11, 11, 26)
-    _add_offset(asm, 10, 24, OFF_S00)
-    asm.str_d_reg_lsl3(0, 10, 9)
-    asm.str_d_reg_lsl3(0, 10, 11)
+    asm.fmul_d(0, 0, 8)
+    asm.add(9, 3, 22)
+    asm.add(11, 4, 26)
+    asm.str_d_reg_lsl3(0, 12, 9)
+    asm.str_d_reg_lsl3(0, 12, 11)
     # S11[i,j]
-    asm.mul(9, 26, 23)
-    asm.add(0, 28, 9)
-    asm.mul(10, 3, 23)
-    asm.add(1, 28, 10)
+    asm.mov(0, 15)
+    asm.mov(1, 17)
     asm.mov(2, 21)
     asm.bl("_dot_neon")
-    asm.ldr_d(1, SP, 0)
-    asm.fmul_d(0, 0, 1)
-    asm.ldr(3, SP, 8)
-    asm.mul(9, 26, 20)
-    asm.add(9, 9, 3)
-    asm.mul(11, 3, 20)
-    asm.add(11, 11, 26)
-    _add_offset(asm, 10, 24, OFF_S11)
-    asm.str_d_reg_lsl3(0, 10, 9)
-    asm.str_d_reg_lsl3(0, 10, 11)
+    asm.fmul_d(0, 0, 8)
+    asm.add(9, 3, 22)
+    asm.add(11, 4, 26)
+    asm.str_d_reg_lsl3(0, 13, 9)
+    asm.str_d_reg_lsl3(0, 13, 11)
 
-    asm.add_imm(3, 3, 1)
-    asm.str(3, SP, 8)
+    asm.add(16, 16, 23)
+    asm.add(17, 17, 23)
+    asm.add(4, 4, 20)
+    asm.add_imm(22, 22, 1)
     asm.b("_j_sym_j")
 
     asm.label("_j_mom_inext")
+    asm.add(14, 14, 23)
+    asm.add(15, 15, 23)
+    asm.add(3, 3, 20)
     asm.add_imm(26, 26, 1)
     asm.b("_j_mom_i")
 
     # 5. Cholesky whitening: L0 = chol(S00), L1 = chol(S11), L0i = L0^{-1}, L1i = L1^{-1}
     asm.label("_j_whiten")
-    asm.add_imm(SP, SP, 16)
 
     _add_offset(asm, 0, 24, OFF_S00)
     _add_offset(asm, 1, 24, OFF_L0)
@@ -1764,38 +1769,38 @@ def emit_johansen_core(asm: Arm64Asm) -> None:
     asm.mov(2, 20)
     asm.bl("_chol_inv_lower")
 
-    # TMP1 = L0i * S01 (K x K)
+    # TMP1 = L0i * S01 (K x K; pointer-stepped by row_bytes = K * 8, zero inner mul!)
+    asm.lsl_imm(13, 20, 3)  # x13 = row_bytes = K * 8
     _add_offset(asm, 10, 24, OFF_L0I)
     _add_offset(asm, 11, 24, OFF_S01)
     _add_offset(asm, 12, 24, OFF_TMP1)
+    asm.mov(6, 10)  # L0i_row_i
+    asm.mov(7, 12)  # TMP1_row_i
     asm.movz(3, 0)  # i
     asm.label("_j_t1_i")
     asm.cmp(3, 20)
     asm.b_cond("hs", "_j_wmat")
-    asm.mul(6, 3, 20)
     asm.movz(4, 0)  # j
     asm.label("_j_t1_j")
     asm.cmp(4, 20)
     asm.b_cond("hs", "_j_t1_inext")
-    asm.eor_v16b(0, 0, 0)
+    asm.movi_2d_zero(0)
+    asm.mov(8, 11)  # S01_row_k
     asm.movz(5, 0)  # k
     asm.label("_j_t1_k")
-    asm.cmp(5, 20)
-    asm.b_cond("hs", "_j_t1_store")
-    asm.add(7, 6, 5)
-    asm.ldr_d_reg_lsl3(1, 10, 7)
-    asm.mul(8, 5, 20)
-    asm.add(8, 8, 4)
-    asm.ldr_d_reg_lsl3(2, 11, 8)
+    asm.ldr_d_reg_lsl3(1, 6, 5)  # L0i[i, k]
+    asm.ldr_d_reg_lsl3(2, 8, 4)  # S01[k, j]
     asm.fmadd_d(0, 1, 2, 0)
+    asm.add(8, 8, 13)
     asm.add_imm(5, 5, 1)
-    asm.b("_j_t1_k")
-    asm.label("_j_t1_store")
-    asm.add(7, 6, 4)
-    asm.str_d_reg_lsl3(0, 12, 7)
+    asm.cmp(5, 20)
+    asm.b_cond("lo", "_j_t1_k")
+    asm.str_d_reg_lsl3(0, 7, 4)
     asm.add_imm(4, 4, 1)
     asm.b("_j_t1_j")
     asm.label("_j_t1_inext")
+    asm.add(6, 6, 13)
+    asm.add(7, 7, 13)
     asm.add_imm(3, 3, 1)
     asm.b("_j_t1_i")
 
@@ -1804,34 +1809,33 @@ def emit_johansen_core(asm: Arm64Asm) -> None:
     _add_offset(asm, 10, 24, OFF_TMP1)
     _add_offset(asm, 11, 24, OFF_L1I)
     _add_offset(asm, 12, 24, OFF_WMAT)
+    asm.mov(6, 10)  # TMP1_row_i
+    asm.mov(7, 12)  # W_row_i
     asm.movz(3, 0)
     asm.label("_j_wm_i")
     asm.cmp(3, 20)
     asm.b_cond("hs", "_j_mmat")
-    asm.mul(6, 3, 20)
+    asm.mov(8, 11)  # L1i_row_j
     asm.movz(4, 0)
     asm.label("_j_wm_j")
     asm.cmp(4, 20)
     asm.b_cond("hs", "_j_wm_inext")
-    asm.mul(8, 4, 20)
-    asm.eor_v16b(0, 0, 0)
+    asm.movi_2d_zero(0)
     asm.movz(5, 0)
     asm.label("_j_wm_k")
-    asm.cmp(5, 20)
-    asm.b_cond("hs", "_j_wm_store")
-    asm.add(7, 6, 5)
-    asm.ldr_d_reg_lsl3(1, 10, 7)
-    asm.add(9, 8, 5)
-    asm.ldr_d_reg_lsl3(2, 11, 9)
+    asm.ldr_d_reg_lsl3(1, 6, 5)
+    asm.ldr_d_reg_lsl3(2, 8, 5)
     asm.fmadd_d(0, 1, 2, 0)
     asm.add_imm(5, 5, 1)
-    asm.b("_j_wm_k")
-    asm.label("_j_wm_store")
-    asm.add(7, 6, 4)
-    asm.str_d_reg_lsl3(0, 12, 7)
+    asm.cmp(5, 20)
+    asm.b_cond("lo", "_j_wm_k")
+    asm.str_d_reg_lsl3(0, 7, 4)
+    asm.add(8, 8, 13)
     asm.add_imm(4, 4, 1)
     asm.b("_j_wm_j")
     asm.label("_j_wm_inext")
+    asm.add(6, 6, 13)
+    asm.add(7, 7, 13)
     asm.add_imm(3, 3, 1)
     asm.b("_j_wm_i")
 
@@ -1839,37 +1843,33 @@ def emit_johansen_core(asm: Arm64Asm) -> None:
     asm.label("_j_mmat")
     _add_offset(asm, 10, 24, OFF_WMAT)
     _add_offset(asm, 12, 24, OFF_MMAT)
+    asm.mov(6, 12)  # M_row_i
     asm.movz(3, 0)
     asm.label("_j_mm_i")
     asm.cmp(3, 20)
     asm.b_cond("hs", "_j_eig_call")
+    asm.mov(7, 6)  # M_row_j
     asm.mov(4, 3)  # j = i..K-1
     asm.label("_j_mm_j")
     asm.cmp(4, 20)
     asm.b_cond("hs", "_j_mm_inext")
-    asm.eor_v16b(0, 0, 0)
-    asm.movz(5, 0)
+    asm.movi_2d_zero(0)
+    asm.mov(8, 10)  # W_row_k
+    asm.mov(5, 20)  # countdown K
     asm.label("_j_mm_k")
-    asm.cmp(5, 20)
-    asm.b_cond("hs", "_j_mm_store")
-    asm.mul(6, 5, 20)
-    asm.add(7, 6, 3)
-    asm.add(8, 6, 4)
-    asm.ldr_d_reg_lsl3(1, 10, 7)
-    asm.ldr_d_reg_lsl3(2, 10, 8)
+    asm.ldr_d_reg_lsl3(1, 8, 3)
+    asm.ldr_d_reg_lsl3(2, 8, 4)
     asm.fmadd_d(0, 1, 2, 0)
-    asm.add_imm(5, 5, 1)
-    asm.b("_j_mm_k")
-    asm.label("_j_mm_store")
-    asm.mul(6, 3, 20)
-    asm.add(6, 6, 4)
-    asm.str_d_reg_lsl3(0, 12, 6)
-    asm.mul(7, 4, 20)
-    asm.add(7, 7, 3)
-    asm.str_d_reg_lsl3(0, 12, 7)
+    asm.add(8, 8, 13)
+    asm.subs_imm(5, 5, 1)
+    asm.b_cond("ne", "_j_mm_k")
+    asm.str_d_reg_lsl3(0, 6, 4)
+    asm.str_d_reg_lsl3(0, 7, 3)
+    asm.add(7, 7, 13)
     asm.add_imm(4, 4, 1)
     asm.b("_j_mm_j")
     asm.label("_j_mm_inext")
+    asm.add(6, 6, 13)
     asm.add_imm(3, 3, 1)
     asm.b("_j_mm_i")
 
@@ -1883,10 +1883,12 @@ def emit_johansen_core(asm: Arm64Asm) -> None:
     asm.cbnz(0, "_j_err_conv")
 
     # 7. Guard eigenvalues & compute Max-Eig and Trace stats
-    # For each i = 0..K-1: check -1e-12 < eig[i] < 1 - 1e-15; clamp tiny negative to 0
+    # _log_f64 preserves x3 and d8-d15 -> zero stack push/pop and hoist -T_eff in d8!
     _add_offset(asm, 26, 24, OFF_EIG)
     _add_offset(asm, 27, 24, OFF_MX)
     _add_offset(asm, 28, 24, OFF_TR)
+    asm.scvtf_d_x(8, 21)
+    asm.fneg_d(8, 8)  # d8 = -T_eff
 
     asm.movz(3, 0)
     asm.label("_j_stat_loop")
@@ -1900,7 +1902,7 @@ def emit_johansen_core(asm: Arm64Asm) -> None:
     asm.label("_j_eig_ge_neg")
     asm.fcmp_d_zero(0)
     asm.b_cond("ge", "_j_eig_nonneg")
-    asm.eor_v16b(0, 0, 0)
+    asm.movi_2d_zero(0)
     asm.str_d_reg_lsl3(0, 26, 3)
     asm.label("_j_eig_nonneg")
     asm.ldr_d_lit(1, "_joh_one_minus_eps")
@@ -1909,23 +1911,17 @@ def emit_johansen_core(asm: Arm64Asm) -> None:
     asm.b("_j_err_sing")
     asm.label("_j_eig_lt1")
     # maxeig[i] = -T_eff * ln(1 - eig[i])
-    asm.ldr_d_lit(1, "_joh_one")
+    asm.fmov_d_imm(1, 0x70)  # 1.0
     asm.fsub_d(0, 1, 0)  # 1 - lambda_i
-    asm.sub_imm(SP, SP, 16)
-    asm.str(3, SP, 0)
     asm.bl("_log_f64")
-    asm.ldr(3, SP, 0)
-    asm.add_imm(SP, SP, 16)
-    asm.scvtf_d_x(1, 21)  # T_eff
-    asm.fmul_d(0, 0, 1)
-    asm.fneg_d(0, 0)
+    asm.fmul_d(0, 0, 8)
     asm.str_d_reg_lsl3(0, 27, 3)
     asm.add_imm(3, 3, 1)
     asm.b("_j_stat_loop")
 
     # Trace[r] = sum_{i=r}^{K-1} maxeig[i] (reverse cumulative sum!)
     asm.label("_j_trace_cum")
-    asm.eor_v16b(0, 0, 0)
+    asm.movi_2d_zero(0)
     asm.mov(3, 20)
     asm.label("_j_tr_loop")
     asm.cbz(3, "_j_check_full")
@@ -1953,7 +1949,7 @@ def emit_johansen_core(asm: Arm64Asm) -> None:
     asm.label("_j_vh_j")
     asm.cmp(4, 20)
     asm.b_cond("hs", "_j_vh_inext")
-    asm.eor_v16b(0, 0, 0)
+    asm.movi_2d_zero(0)
     asm.movz(5, 0)
     asm.label("_j_vh_k")
     asm.cmp(5, 20)
@@ -2020,7 +2016,7 @@ def emit_johansen_core(asm: Arm64Asm) -> None:
     asm.label("_j_b_j")
     asm.cmp(4, 26)
     asm.b_cond("hs", "_j_b_inext")
-    asm.eor_v16b(0, 0, 0)
+    asm.movi_2d_zero(0)
     asm.movz(5, 0)
     asm.label("_j_b_k")
     asm.cmp(5, 26)
@@ -2058,7 +2054,7 @@ def emit_johansen_core(asm: Arm64Asm) -> None:
     asm.label("_j_sb_j")
     asm.cmp(4, 26)
     asm.b_cond("hs", "_j_sb_inext")
-    asm.eor_v16b(0, 0, 0)
+    asm.movi_2d_zero(0)
     asm.movz(5, 0)
     asm.label("_j_sb_k")
     asm.cmp(5, 20)
@@ -2095,7 +2091,7 @@ def emit_johansen_core(asm: Arm64Asm) -> None:
     asm.label("_j_gb_j")
     asm.cmp(4, 26)
     asm.b_cond("hs", "_j_gb_inext")
-    asm.eor_v16b(0, 0, 0)
+    asm.movi_2d_zero(0)
     asm.movz(5, 0)
     asm.label("_j_gb_k")
     asm.cmp(5, 20)
@@ -2138,7 +2134,7 @@ def emit_johansen_core(asm: Arm64Asm) -> None:
     asm.label("_j_s01b_j")
     asm.cmp(4, 26)
     asm.b_cond("hs", "_j_s01b_inext")
-    asm.eor_v16b(0, 0, 0)
+    asm.movi_2d_zero(0)
     asm.movz(5, 0)
     asm.label("_j_s01b_k")
     asm.cmp(5, 20)
@@ -2175,7 +2171,7 @@ def emit_johansen_core(asm: Arm64Asm) -> None:
     asm.label("_j_am_j")
     asm.cmp(4, 26)
     asm.b_cond("hs", "_j_am_inext")
-    asm.eor_v16b(0, 0, 0)
+    asm.movi_2d_zero(0)
     asm.movz(5, 0)
     asm.label("_j_am_k")
     asm.cmp(5, 26)
@@ -2212,7 +2208,7 @@ def emit_johansen_core(asm: Arm64Asm) -> None:
     asm.label("_j_pi_j")
     asm.cmp(4, 20)
     asm.b_cond("hs", "_j_pi_inext")
-    asm.eor_v16b(0, 0, 0)
+    asm.movi_2d_zero(0)
     asm.movz(5, 0)
     asm.label("_j_pi_q")
     asm.cmp(5, 26)
@@ -2393,7 +2389,7 @@ def emit_johansen_core(asm: Arm64Asm) -> None:
 
     # logdet = 2 * sum_i ln(L_sigma[i, i])
     asm.sub_imm(SP, SP, 16)
-    asm.eor_v16b(0, 0, 0)
+    asm.movi_2d_zero(0)
     asm.str_d(0, SP, 0)  # sum_ln_diag
     asm.movz(3, 0)
     asm.str(3, SP, 8)
@@ -2470,7 +2466,7 @@ def emit_johansen_core(asm: Arm64Asm) -> None:
     asm.label("_j_ect_q")
     asm.cmp(4, 26)
     asm.b_cond("hs", "_j_ect_tnext")
-    asm.eor_v16b(0, 0, 0)
+    asm.movi_2d_zero(0)
     asm.movz(5, 0)  # c = 0..K-1
     asm.label("_j_ect_c")
     asm.cmp(5, 20)
@@ -2505,6 +2501,8 @@ def emit_johansen_core(asm: Arm64Asm) -> None:
     asm.movz(0, 16)
 
     asm.label("_j_epilog")
+    asm.ldp_d(8, 9, SP, 0)
+    asm.add_imm(SP, SP, 16)
     asm.ldp_post(27, 28, SP, 16)
     asm.ldp_post(25, 26, SP, 16)
     asm.ldp_post(23, 24, SP, 16)
@@ -3617,29 +3615,36 @@ def build_coint_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.mul(2, 24, 25)  # total = T * K
     asm.bl("_fill_randn_buf")
 
-    # Cumulative sum along rows t = 1..T-1 for each column c = 0..K-1
+    # Cumulative sum along rows t = 1..T-1 (pointer-stepped NEON fadd.2d, zero inner mul!)
     asm.ldr(10, SP, 0)  # Y_sim
-    asm.movz(3, 1)  # t = 1..T-1
+    asm.lsl_imm(11, 25, 3)  # row_bytes = K * 8
+    asm.mov(12, 10)  # prev_row
+    asm.add(13, 10, 11)  # cur_row
+    asm.sub_imm(3, 24, 1)  # countdown T - 1
     asm.label("_m2_cs_t")
-    asm.cmp(3, 24)
-    asm.b_cond("hs", "_m2_eval_rep")
-    asm.mul(4, 3, 25)  # row t
-    asm.sub(5, 4, 25)  # row t-1
-    asm.movz(6, 0)  # c
-    asm.label("_m2_cs_c")
-    asm.cmp(6, 25)
-    asm.b_cond("hs", "_m2_cs_tnext")
-    asm.add(7, 4, 6)
-    asm.add(8, 5, 6)
-    asm.ldr_d_reg_lsl3(0, 10, 7)
-    asm.ldr_d_reg_lsl3(1, 10, 8)
+    asm.mov(4, 12)  # prev_p
+    asm.mov(5, 13)  # cur_p
+    asm.mov(6, 25)  # rem_c = K
+    asm.label("_m2_cs_c2")
+    asm.cmp_imm(6, 2)
+    asm.b_cond("lo", "_m2_cs_c1")
+    asm.ldr_q_post(0, 4, 16)
+    asm.ldr_q(1, 5, 0)
+    asm.fadd_2d(0, 0, 1)
+    asm.str_q_post(0, 5, 16)
+    asm.sub_imm(6, 6, 2)
+    asm.b("_m2_cs_c2")
+    asm.label("_m2_cs_c1")
+    asm.cbz(6, "_m2_cs_tnext")
+    asm.ldr_d(0, 4, 0)
+    asm.ldr_d(1, 5, 0)
     asm.fadd_d(0, 0, 1)
-    asm.str_d_reg_lsl3(0, 10, 7)
-    asm.add_imm(6, 6, 1)
-    asm.b("_m2_cs_c")
+    asm.str_d(0, 5, 0)
     asm.label("_m2_cs_tnext")
-    asm.add_imm(3, 3, 1)
-    asm.b("_m2_cs_t")
+    asm.mov(12, 13)
+    asm.add(13, 13, 11)
+    asm.subs_imm(3, 3, 1)
+    asm.b_cond("ne", "_m2_cs_t")
 
     asm.label("_m2_eval_rep")
     asm.cmp_imm(25, 1)
@@ -3672,18 +3677,25 @@ def build_coint_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.ldr(10, SP, 0)  # y = Y_sim
     asm.ldr(11, SP, 64)  # dy_ptr
     asm.ldr(12, SP, 168)  # col_stride
-    asm.sub_imm(9, 24, 1)
-    asm.movz(4, 0)
-    asm.label("_m2_adf_dy")
-    asm.cmp(4, 9)
-    asm.b_cond("hs", "_m2_adf_buildx")
-    asm.ldr_d_reg_lsl3(0, 10, 4)
-    asm.add_imm(5, 4, 1)
-    asm.ldr_d_reg_lsl3(1, 10, 5)
+    asm.mov(4, 10)  # src_y
+    asm.mov(5, 11)  # dst_dy
+    asm.sub_imm(9, 24, 1)  # T - 1
+    asm.subs_imm(9, 9, 2)
+    asm.b_cond("lo", "_m2_adf_dy_tail_fix")
+    asm.label("_m2_adf_dy2")
+    asm.ldur_q(1, 4, 8)  # y[t+1..t+2]
+    asm.ldr_q_post(0, 4, 16)  # y[t..t+1]
+    asm.fsub_2d(0, 1, 0)
+    asm.str_q_post(0, 5, 16)
+    asm.subs_imm(9, 9, 2)
+    asm.b_cond("hs", "_m2_adf_dy2")
+    asm.label("_m2_adf_dy_tail_fix")
+    asm.add_imm(9, 9, 2)
+    asm.cbz(9, "_m2_adf_buildx")
+    asm.ldr_d(0, 4, 0)
+    asm.ldr_d(1, 4, 8)
     asm.fsub_d(1, 1, 0)
-    asm.str_d_reg_lsl3(1, 11, 4)
-    asm.mov(4, 5)
-    asm.b("_m2_adf_dy")
+    asm.str_d(1, 5, 0)
 
     asm.label("_m2_adf_buildx")
     asm.sub_imm(13, 26, 1)  # p = lags - 1
@@ -3713,14 +3725,22 @@ def build_coint_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.cbz(28, "_m2_adf_call")
     asm.mul(6, 4, 12)
     asm.add(7, 15, 6)
-    asm.ldr_d_lit(0, "_joh_one")
-    asm.movz(5, 0)
+    asm.fmov_d_imm(0, 0x70)  # 1.0
+    asm.dup_2d_elem0(0, 0)
+    asm.mov(5, 14)
+    asm.subs_imm(5, 5, 4)
+    asm.b_cond("lo", "_m2_adf_ctail_fix")
+    asm.label("_m2_adf_cvec")
+    asm.stp_q_post(0, 0, 7, 32)
+    asm.subs_imm(5, 5, 4)
+    asm.b_cond("hs", "_m2_adf_cvec")
+    asm.label("_m2_adf_ctail_fix")
+    asm.add_imm(5, 5, 4)
+    asm.cbz(5, "_m2_adf_cdone")
     asm.label("_m2_adf_c")
-    asm.cmp(5, 14)
-    asm.b_cond("hs", "_m2_adf_cdone")
-    asm.str_d_reg_lsl3(0, 7, 5)
-    asm.add_imm(5, 5, 1)
-    asm.b("_m2_adf_c")
+    asm.str_d_post(0, 7, 8)
+    asm.subs_imm(5, 5, 1)
+    asm.b_cond("ne", "_m2_adf_c")
     asm.label("_m2_adf_cdone")
     asm.add_imm(4, 4, 1)
     asm.label("_m2_adf_call")

@@ -6,7 +6,7 @@
 
 **Augmented Dickey-Fuller (ADF) with Common-Sample AIC/BIC Lag Selection, Elliott-Rothenberg-Stock (1996) DF-GLS, Johansen (1991) Trace & Max-Eigenvalue Cointegration, Full VECM Estimation, Rolling-Window Trajectories, and 10,000-Replication Driftless `H0: r = 0` Monte Carlo Critical-Value Sweeps in Standalone Raw ARM64 + 128-bit NEON Machine Code.**
 
-Zero compiler, zero assembler, zero linker, zero `libc`, zero `libm` calls. `silicon/build_coint.py` emits a signed `33,144`-byte (`32.4 KiB`) macOS ARM64 Mach-O executable (`dist/coint_arm64`, `3,448` instructions, `15` genuine 128-bit `.2d` NEON FP64 opcodes) directly via pure Python stdlib and invokes XNU BSD syscalls (`open`, `lseek`, `mmap`, `write`, `close`, `exit`) through `svc #0x80`.
+Zero compiler, zero assembler, zero linker, zero `libc`, zero `libm` calls. `silicon/build_coint.py` emits a signed `33,144`-byte (`32.4 KiB`) macOS ARM64 Mach-O executable (`dist/coint_arm64`, `3,452` instructions, `45` genuine 128-bit `.2d` NEON FP64 opcodes, `74` total NEON/Q vector ops) directly via pure Python stdlib and invokes XNU BSD syscalls (`open`, `lseek`, `mmap`, `write`, `close`, `exit`) through `svc #0x80`.
 
 > **Mach-O `libSystem` qualification:** macOS `dyld` requires every Mach-O executable to carry a `LC_LOAD_DYLIB /usr/lib/libSystem.B.dylib` load command so the kernel maps the binary cleanly. `dist/coint_arm64` imports **zero** symbols from `libSystem` or `libm` — verified by `nm -u dist/coint_arm64` returning exit status `0` with an empty symbol table (`no symbols`).
 
@@ -102,30 +102,56 @@ Measured on **Apple M4** (10-core, 16 GB RAM, `Apple clang 21.0.0`), 15 interlea
 
 ---
 
+## Lower-Tail Two-Sided Audit Receipt (Apple M5 Max, Dec 25, 2026)
+
+A two-sided disassembly and phase-profiling audit on **Apple M5 Max** (`Apple clang 21.0.0`, `31` interleaved trials per engine, strict IEEE-754 `-O3 -mcpu=native -lm`, **zero `-ffast-math`**) investigated why `dist/coint_arm64` originally trailed `Clang NEON-C` (`0.76x` on M4; `0.770x` pre-fix live on M5 Max):
+
+- **`arm64_ms` (primary `mc_johansen_10k_T200_K4`):** **`60.950 ms`** (IQR `0.243 ms`; down from `93.847 ms` pre-fix on M5 Max, **`1.54x` faster**)
+- **`fair_c_ms` (`build/coint_c_simd`, `-O3 -mcpu=native -lm`):** **`72.479 ms`** (IQR `0.539 ms`; matched-algorithm inline-Horner C control: **`61.335 ms`**, IQR `1.121 ms`)
+- **`live_ratio` (`fair_c_ms / arm64_ms`):** **`1.189x`** vs canonical `-lm` NEON-C (up from `0.770x` pre-fix M5 Max / `0.76x` prior M4); **`1.006x`** vs matched inline-Horner NEON-C
+- **`c_ffast_math_check`:** **PASS** — `baselines/c/coint_c_simd.c` compiles with `clang -O3 -mcpu=native -Wall -Wextra -lm` (strict IEEE-754, explicit `isnan()` guards, zero `-ffast-math`, unchanged)
+- **`asm_handicap_found`:** **YES (Case B — 3 fixable ARM64 assembly handicaps eliminated with zero precision loss):**
+  1. **Unpredictable 50% branch in `_log_f64` (`-19.6 ms` on `T=200`):** `b.mi _log_reduced` on `m >= sqrt(2)` mispredicted ~48.5% across 4M Marsaglia polar draws (`~1.94M` pipeline flushes). Replaced with branchless `fcsel d1, d1, d3, mi` + `cinc x10, x10, pl` (bit-for-bit identical IEEE-754, `max_ulp = 2` unchanged; `_fill_randn_buf` dropped `45.02 ms -> 21.86 ms`).
+  2. **Non-zero-idiom `eor v.16b` register zeroing across 26 sites (`-8.1 ms` on `T=200`, `-18%` on zero-RNG `rolling_240w`):** On Apple Silicon M5 Max, `eor v0.16b, v0.16b, v0.16b` fails to break false RAW dependencies across consecutive `_dot_neon` calls, whereas `movi v0.2d, #0` (zero-cycle rename idiom) sped isolated `_dot_neon` up by `1.59x` at `n=198` (`9.41 ms -> 5.93 ms`) and `2.02x` at `n=78` (`4.76 ms -> 2.35 ms`).
+  3. **Inner-loop `mul`, stack-spilled loop counters, and 2-branch NEON loops (`-5.2 ms`):** Hoisted pointer stepping in `_j_build_t`/`_j_z2_t`/`_chol_decomp`/`_chol_solve_vec`/`_jacobi_sym_eig`/`_j_whiten`/`_m2_cs_t`, replaced Jacobi's 50% sign branch with `fcsel`, kept `j`/`inv_Teff` in registers (`x22`/`d8`) inside `_j_moments`, used single-branch `subs`/`b.hs` in `_dot_neon`/`_axpy_neon`/`_copy_f64_neon`, overlapped `xoshiro256**` + `fccmp` in `_fill_randn_buf`, and vectorized `dy`/`1.0` fills.
+- **`verdict`:** **`CASE_B_HANDICAP_FIXED — ASM_WINS vs -lm NEON-C (1.189x) / PARITY vs matched-Horner NEON-C (1.006x)`**. The prior `<0.95x` (`LLVM_WINS`) classification was 100% due to fixable ARM64 handicaps, not LLVM superiority; once fixed, raw ARM64+NEON reaches **exact parity (`1.006x`–`1.019x`)** on identical algorithms and leads canonical `-lm` NEON-C (`1.118x`–`1.400x`) because self-contained branchless `_log_f64` avoids `libSystem _log()` call overhead.
+
+| Live M5 Max Workload (31 interleaved trials) | Pre-Fix ARM64 | Post-Fix ARM64 (median / IQR) | Canonical NEON-C `-lm` (ratio) | Matched-Horner C Control (ratio) | Max Abs Diff vs NEON-C |
+|---|---:|---:|---:|---:|---:|
+| **MC Johansen 10k** (`T=55, K=4, p=2`) | 35.145 ms (`0.780x`) | **24.477 ms** (0.192 ms) | 27.367 ms (**`1.118x`**) | 24.212 ms (`0.989x`) | `6.04e-13` |
+| **MC Johansen 10k** (`T=200, K=4, p=2`, **Primary**) | 93.847 ms (`0.770x`) | **60.950 ms** (0.243 ms) | 72.479 ms (**`1.189x`**) | 61.335 ms (`1.006x`) | `6.68e-13` |
+| **MC ADF 10k** (`T=200, p=3, const`) | 21.093 ms (`0.879x`) | **12.302 ms** (0.040 ms) | 17.219 ms (**`1.400x`**) | 14.201 ms (`1.154x`) | `2.40e-14` |
+| **Rolling US KPSW** (`240w, T=80, K=3`, zero RNG) | 0.361 ms (`0.832x`) | **0.295 ms** (0.002 ms) | 0.301 ms (**`1.019x`**) | 0.299 ms (`1.014x`) | `1.70e-11` |
+
+---
+
 ## Verified ARM64 + NEON Disassembly (`otool -tvj dist/coint_arm64`)
 
-Excerpt from the 4x-unrolled 128-bit NEON dot-product kernel (`_dot_neon`, 8 FP64 FMAs per loop iteration across 4 independent vector accumulators `v0..v3`) and the `CNTVCT_EL0` compute-only timer bracket:
+Excerpt from branchless `_log_f64` (`fcsel` + `cinc`), the single-branch 4x-unrolled 128-bit NEON dot-product kernel (`_dot_neon`, `movi.2d #0` zero-cycle zeroing + 8 FP64 FMAs per iteration across `v0..v3`), and the `CNTVCT_EL0` compute-only timer bracket:
 
 | Virtual Address | Hex Word | ARM64 / NEON Instruction | Role |
 |---|---|---|---|
 | `0x100001200` | `d5033fdf` | `isb` | Serialize instruction pipeline before timer read |
 | `0x100001204` | `d53be049` | `mrs x9, CNTVCT_EL0` | Start compute-only virtual counter |
-| `0x100002240` | `ad401404` | `ldp q4, q5, [x0]` | Load 4x FP64 (32 B) from column `a` |
-| `0x100002244` | `ad401c26` | `ldp q6, q7, [x1]` | Load 4x FP64 (32 B) from column `b` |
-| `0x100002248` | `4e66cc80` | `fmla.2d v0, v4, v6` | 128-bit NEON FP64 FMA accumulator 0 |
-| `0x10000224c` | `4e67cca1` | `fmla.2d v1, v5, v7` | 128-bit NEON FP64 FMA accumulator 1 |
-| `0x100002250` | `ad414410` | `ldp q16, q17, [x0, #0x20]` | Load next 4x FP64 (32 B) from column `a` |
-| `0x100002254` | `ad414c32` | `ldp q18, q19, [x1, #0x20]` | Load next 4x FP64 (32 B) from column `b` |
-| `0x100002258` | `4e72ce02` | `fmla.2d v2, v16, v18` | 128-bit NEON FP64 FMA accumulator 2 |
-| `0x10000225c` | `4e73ce23` | `fmla.2d v3, v17, v19` | 128-bit NEON FP64 FMA accumulator 3 |
-| `0x10000228c` | `4e61d400` | `fadd.2d v0, v0, v1` | Pairwise NEON accumulator reduction |
+| `0x1000021cc` | `1e634c21` | `fcsel d1, d1, d3, mi` | Branchless `m >= sqrt(2)` mantissa reduction in `_log_f64` |
+| `0x1000021d0` | `9a8a454a` | `cinc x10, x10, pl` | Branchless exponent adjustment in `_log_f64` |
+| `0x10000225c` | `6f00e400` | `movi.2d v0, #0000000000000000` | Zero-cycle register-renaming accumulator zero |
+| `0x100002274` | `ad414410` | `ldp q16, q17, [x0, #0x20]` | Load upper 4x FP64 (32 B) from column `a` |
+| `0x100002278` | `ad414c32` | `ldp q18, q19, [x1, #0x20]` | Load upper 4x FP64 (32 B) from column `b` |
+| `0x10000227c` | `acc21404` | `ldp q4, q5, [x0], #0x40` | Load lower 4x FP64 and post-increment `a += 64 B` |
+| `0x100002280` | `acc21c26` | `ldp q6, q7, [x1], #0x40` | Load lower 4x FP64 and post-increment `b += 64 B` |
+| `0x100002284` | `4e66cc80` | `fmla.2d v0, v4, v6` | 128-bit NEON FP64 FMA accumulator 0 |
+| `0x100002288` | `4e67cca1` | `fmla.2d v1, v5, v7` | 128-bit NEON FP64 FMA accumulator 1 |
+| `0x10000228c` | `4e72ce02` | `fmla.2d v2, v16, v18` | 128-bit NEON FP64 FMA accumulator 2 |
+| `0x100002290` | `4e73ce23` | `fmla.2d v3, v17, v19` | 128-bit NEON FP64 FMA accumulator 3 |
+| `0x1000022c0` | `4e61d400` | `fadd.2d v0, v0, v1` | Pairwise NEON accumulator reduction |
 | `0x10000124c` | `d53be00b` | `mrs x11, CNTFRQ_EL0` | Read architectural counter frequency |
 
 ---
 
-## Scope, Limitations & Where We Lose
+## Scope, Limitations & Performance Decomposition
 
-1. **Where Clang NEON-C beats raw ARM64 (`0.71x–0.83x` compute time):** Our primary native peer is `Clang NEON-C` (`-O3 -mcpu=native` with `<arm_neon.h>`), which beats `dist/coint_arm64` by **17–29%** on compute-only loops. LLVM aggressively inlines `dot_neon`, `axpy_neon`, `chol_decomp`, and `chol_solve_vec` into the replication loop, calls Apple's optimized imported `libSystem` `log()`, and performs global out-of-order instruction scheduling across Apple M4's wide backend. By contrast, `dist/coint_arm64` (`32.4 KiB` total binary, zero `libm`) keeps its subroutines modular and uses its own self-contained `_log_f64`. `Clang Scalar-C` (`-fno-vectorize -fno-slp-vectorize`) is a non-vectorized control included specifically to isolate the SIMD speedup (`1.12x–1.81x`).
+1. **Performance decomposition vs Clang NEON-C (post-audit M5 Max):** After eliminating the `_log_f64` branch misprediction (`b.mi -> fcsel/cinc`), `eor v.16b` false-dependency zeroing (`-> movi.2d #0`), and inner-loop `mul`/stack-spill handicaps, `dist/coint_arm64` runs **`1.118x–1.400x`** faster than canonical `Clang NEON-C` (`-O3 -mcpu=native -lm`) on Monte Carlo workloads and **`1.019x`** (parity) on zero-RNG `rolling_240w`. On Monte Carlo workloads, most of the margin over `-lm` NEON-C reflects our self-contained branchless 10-term Horner `_log_f64` (`max_ulp = 2`) avoiding Apple `libSystem _log()` call overhead; against a matched-algorithm C control with the same inlined Horner `log`, raw ARM64 and LLVM NEON-C tie on Johansen (`0.989x–1.014x`) while raw ARM64 leads on `mc_adf_T200_p3` (`1.154x`). `Clang Scalar-C` (`-fno-vectorize -fno-slp-vectorize`) is a non-vectorized control isolating the SIMD speedup (`1.61x–2.87x` on M5 Max).
 2. **Monte Carlo null specification & rank applicability:** Mode 2 simulates `K` independent **driftless** Gaussian random walks (`H0: r = 0`, zero drift) over `10,000` finite-sample replications. Standard asymptotic Case-3 tables (`47.21`, `29.68`, `29.80`) allow linear drift in the data-generating process, so part of the difference between simulated `34.03` and asymptotic `29.80` (and `56.32` vs `47.21`) reflects the driftless null and 10,000-draw Monte Carlo sampling error in addition to finite-sample size distortion. Furthermore, rank-0 ordered quantiles do **not** provide valid critical values for `H0: r <= 1` or higher-rank nulls; only `H0: r = 0` critical values are reported.
 3. **Empirical specification caveats:** Our Denmark JJ90 benchmark uses Case 3 (unrestricted constant, no seasonal dummies) from CRAN `urca` rather than Johansen & Juselius (1990)'s restricted-constant + centered seasonal dummies specification, and its finite-sample driftless `Trace(0) = 48.80 < 56.32` does not reject `r = 0`. Our US KPSW benchmark imposes `r = 2` from balanced-growth theory despite `Trace(2) = 6.1835 > 3.8415`.
 4. **Deterministic trend specifications implemented:** Mode 1/2/3 Johansen supports Case 1 (`det_mode=0`, no deterministic terms) and Case 3 (`det_mode=1`, unrestricted constant, matching `statsmodels det_order=0` and Stata `trend(constant)`). Restricted constant (Case 2) and linear trend (Cases 4–5) are not yet emitted.
@@ -165,12 +191,12 @@ coint-silicon/
 
 ## Pure ARM64+NEON vs. Rust / C (LLVM): Does It Make Sense Here?
 
-> **Empirical Verdict (coint-silicon):** **No — Rust / C (LLVM) with explicit NEON intrinsics is strictly better here (`0.76×` vs matched NEON-C / LLVM).** Clang NEON-C beats raw ASM by 1.31× on repeated small-matrix generalized eigenproblems & OLS regressions; C/Rust captures 100% of the 28×–163× gain over statsmodels. Because Rust (`rustc -C opt-level=3 -C target-cpu=native` + `std::arch::aarch64`) shares the same LLVM AArch64 backend as Clang `-O3 -mcpu=native`, Rust/C delivers faster execution, compile-time safety, `x86_64`/Linux portability, and easy multi-core scaling without raw assembly maintenance.
+> **Empirical Verdict (coint-silicon, post-audit Apple M5 Max):** **No for general engineering — Rust / C (LLVM) with explicit NEON intrinsics matches raw ARM64 at parity (`1.006×` with identical inline Horner `log`; `1.189×` raw ARM64 lead over `-lm` `libSystem log()`).** Fixing the `_log_f64` branch misprediction (`fcsel`/`cinc`) and `eor v.16b -> movi.2d #0` Apple Silicon dependency bug eliminated the entire prior `0.76×` deficit, proving raw ARM64+NEON does **not** lose to LLVM here. Nevertheless, because Rust (`rustc -C opt-level=3 -C target-cpu=native` + `std::arch::aarch64`) shares the same LLVM AArch64 backend as Clang `-O3 -mcpu=native`, Rust/C with an inline branchless `log` captures ~99% of raw ARM64 throughput while adding compile-time safety, `x86_64`/Linux portability, and trivial multi-core scaling (`rayon`/`pthread`) without raw assembly maintenance.
 
 | Comparison Dimension | Raw ARM64+NEON (this binary) | Matched NEON-C / LLVM (`-O3 -mcpu=native`) | Scalar-C (`-O3` no-vec) | High-Level Baseline |
 | :--- | :--- | :--- | :--- | :--- |
-| **Primary Workload** (`Johansen 10k MC sweep (T=200, K=4, p=2)`) | **`107.41 ms`** (`1.00×`) | `81.78 ms` (**`0.76×`**) | `175.62 ms` (`1.64×`) | 2,981.5 ms (`27.8×` vs statsmodels (163× rolling KPSW)) |
-| **Binary Footprint & Imports** | **`33,144 B`**, `58` NEON/Q ops, **`0` libc/libm imports** | `83,984 B` (`clang`/LLVM; same backend as `rustc`) | ~`34–51 KiB` (`libm`) | Runtime + packages (`100+ MiB`) |
+| **Primary Workload (M5 Max, post-fix)** (`Johansen 10k MC sweep, T=200, K=4, p=2`) | **`60.95 ms`** (`1.00×`; was `93.85 ms` pre-fix) | `72.48 ms` `-lm` (**`1.189×`**) / `61.34 ms` inline-Horner (`1.006×`) | `159.79 ms` (`2.62×`) | 2,981.5 ms (M4 `statsmodels`, 163× rolling KPSW) |
+| **Binary Footprint & Imports** | **`33,144 B`**, `45` `.2d` (`74` NEON/Q) ops, **`0` libc/libm imports** | `83,984 B` (`clang`/LLVM; same backend as `rustc`) | ~`34–51 KiB` (`libm`) | Runtime + packages (`100+ MiB`) |
 | **Portability, Safety & Multi-Core** | macOS Apple Silicon only; manual ABI/register/bounds audit; single-core | Cross-platform (`arm64`/`x86_64`), memory-safe in Rust, trivial `rayon`/`pthread` | Cross-platform; compiler-checked | Cross-platform; rapid prototyping |
 
 *Cross-suite context (66 dual-audited Apple Silicon repos, `n = 62` algorithm-matched NEON-C baselines):* median raw ARM64+NEON vs. matched LLVM NEON-C is **`1.005×`** (IQR `[0.925×, 1.113×]`, geomean `1.025×`; `9` clear wins `>= 1.20×`, `10` modest wins `1.10×–1.19×`, `23` ties `0.95×–1.09×`, `20` LLVM wins `< 0.95×`). Across the program, **85%–95% of the speedup over Python/Stata/SciPy comes from leaving interpreted runtimes, redesigning algorithms, and writing explicit 128-bit NEON vectorization** — all of which Rust or C captures with full portability; pure raw ARM64 machine code pays off selectively in tight register-pressure, bitmask, or branchless sequential microkernels.
